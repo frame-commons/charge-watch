@@ -268,6 +268,100 @@ class Rules(unittest.TestCase):
                                           (1.0, "USB(1) - V: 15.1, Neg: 15.0;  Cur: -0.02, Neg:  3.0;  Type: C PD")]))
         self.assertNotEqual(got[0].get("qph"), 2)
 
+    # GallsVital's two Ugreen banks on one headset (#2879): same 15 V / 3 A PPS contract, one fails, one works.
+
+    def _ugreen_100w_timeline(self, minutes=4):
+        """The 100 W log as the live watcher would read it: the posted QPH2 entry and timeout, then the posted stuck
+        state (USB/CHG/FG lines and status_detailed) every 20 s after the next AICL run starts, as the poster says it
+        stayed. Returns (t, line) pairs and the detail to merge, the way the live watcher merges sysfs."""
+        lines = rl.timed(rl.UGREEN_100W_FAIL) + rl.timed(rl.UGREEN_100W_STUCK)
+        state = [l for l in rl.UGREEN_100W_STUCK.splitlines() if l.startswith(("USB(", "CHG(", "FG INT"))]
+        t0 = rl.secs("22:31:30")
+        for i in range(minutes * 3):
+            lines += [(t0 + 20 * i, "QPH(1) - Sel: AICL; Load: 0x1")] + [(t0 + 20 * i + 1, l) for l in state]
+        return lines, cw.parse_detail(rl.UGREEN_100W_STUCK_DETAIL)
+
+    def test_ugreen_100w_entry_block_parses_as_qph2_at_zero_amps(self):
+        """'AICL ICL at max ... - Entering QPH2' and 'QPH(1) - Sel: 1->2' are the entry in this log (no 'QPH2
+        Entered' line), and USB Cur -0.02 at 15.5 V is no input (a reading offset, not an error)."""
+        got = list(cw.samples_from_lines(rl.timed(rl.UGREEN_100W_FAIL)))
+        before, entry = got[0], got[1]
+        self.assertEqual((before["usb_cur"], before["chg_stat"]), (0.84, "Charging"))
+        self.assertEqual((entry["qph"], entry["usb_cur"], entry["usb_v"], entry["chg_stat"]),
+                         (2, -0.02, 15.5, "Discharging"))
+        self.assertTrue(cw.plugged(entry))
+        self.assertIn("QPH2", cw.describe(entry))
+        self.assertEqual(len(got), 2)                       # the timeout line alone carries no reading
+        after = list(cw.samples_from_lines(rl.timed(rl.UGREEN_100W_FAIL)[-1:] + [
+            (rl.secs("22:31:06"), "USB(1) - V: 15.3, Neg: 15.0;  Cur: -0.02, Neg:  3.0;  Type: [PD_PPS]")]))
+        self.assertNotEqual(after[-1].get("qph"), 2)        # 'QPH2 Timeout, Exiting' leaves QPH2
+        stuck = list(cw.samples_from_lines([(1.0, l) for l in rl.UGREEN_100W_STUCK.splitlines()]))
+        self.assertTrue(any(s.get("usb_cur") == -0.02 and s.get("soc") == 72 and s.get("fg_cur") == -0.44
+                            for s in stuck), stuck)
+        d = cw.parse_detail(rl.UGREEN_100W_STUCK_DETAIL)
+        self.assertEqual((d["Input OK"], d["IMP Trigger"], d["QPH VIN OK"], d["USB"]), (0, 0, 0, 1))
+
+    def test_ugreen_100w_fail_warns_stuck(self):
+        """QPH2 entered, input to ~0 A at full VBUS, then AICL never completes with Input OK 0: the QPH2 warning
+        ('stuck'), not the generic no-input one, and it holds through the AICL retries after the timeout."""
+        lines, detail = self._ugreen_100w_timeline()
+        rules, seen = cw.Rules(), set()
+        for s in cw.samples_from_lines(lines):
+            if s.get("t", 0) >= rl.secs("22:31:30"):
+                s["detail"] = detail
+            seen.update(rules.step(s))
+        self.assertIn("stuck", seen)
+        self.assertNotIn("no-input", seen)
+        self.assertEqual(rules.active[0], "stuck")
+        self.assertFalse(cw.qph2_stuck(detail))           # status_detailed alone does not say QPH2 here (IMP 0)
+
+    def test_ugreen_100w_fail_replay(self):
+        """The same log through `charge-watch replay`, as saved journal lines: the QPH2 lines survive the filter."""
+        lines, _ = self._ugreen_100w_timeline()
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            f.write("".join(json.dumps({"t": t, "line": l}) + "\n" for t, l in lines))
+        self.assertIn("QPH2 Timeout, Exiting", [l for _, l in cw.load_saved(f.name)])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cw.main(["replay", f.name, "--json"])
+        os.unlink(f.name)
+        self.assertEqual(kinds(json.loads(out.getvalue()))[:1], ["stuck"])
+
+    def test_healthy_45w_exit_survives_replay(self):
+        """'Exiting QPH2' must reach the parser from a saved journal too, or replay calls a healthy unit stuck."""
+        lines = [(rl.secs(t), m) for t, m in rl.HEALTHY_45W_JOURNAL]
+        for i in range(8):
+            lines += [(rl.secs("08:37:07") + 20 * i, "QPH2 Entered"), (rl.secs("08:37:07") + 20 * i, "Exiting QPH2 - Low Current and No Load"),
+                      (rl.secs("08:37:08") + 20 * i, "USB(1) - V: 15.0, Neg: 15.0;  Cur:  0.03, Neg:  3.0;  Type: C PD [PD_PPS]"),
+                      (rl.secs("08:37:08") + 20 * i, "FG INT - V: 8.780;            Cur:  0.00;             SOC: 100 %")]
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            f.write("".join(json.dumps({"t": t, "line": l}) + "\n" for t, l in lines))
+        kept = [l for _, l in cw.load_saved(f.name)]
+        os.unlink(f.name)
+        self.assertIn("Exiting QPH2 - Low Current and No Load", kept)
+
+    def test_ugreen_165w_ok_is_quiet(self):
+        """Same headset, same contract, the 165 W bank: QPH2 entered with 1.20 A in. No warning, ever."""
+        got = list(cw.samples_from_lines([(1.0, l) for l in rl.UGREEN_165W_OK.splitlines()]))
+        self.assertEqual(len(got), 1)
+        b = got[0]
+        self.assertEqual((b["qph"], b["usb_cur"], b["usb_v"]), (2, 1.20, 14.7))
+        for extra in ({}, {"soc": 72, "fg_cur": 1.30}, {"soc": 72, "fg_cur": 1.30, "chg_stat": "Charging"}):
+            rules, seen = cw.Rules(), set()
+            for i in range(30):                               # ten minutes of the same reading
+                seen.update(rules.step({**b, **extra, "t": 1000 + 20 * i}))
+            self.assertEqual(seen, set(), extra)
+
+    def test_qph2_dip_that_recovers_clears_the_qph2_memory(self):
+        """A QPH2 drop to 0 A followed by real current again: a later 0 A without QPH2 is no-input, not stuck."""
+        rules, act = cw.Rules(), []
+        base = {"src": "daemon", "usb_online": 1, "usb_v": 15.0, "usb_neg_v": 15.0, "soc": 60}
+        rules.step({**base, "t": 0, "qph": 2, "usb_cur": -0.02})
+        rules.step({**base, "t": 20, "qph": 1, "usb_cur": 0.85})
+        for i in range(6):
+            act = rules.step({**base, "t": 40 + 20 * i, "qph": 1, "usb_cur": 0.0})
+        self.assertEqual(act, ["no-input"])
+
     def test_shutdown_text_never_calls_powered_off_safe(self):
         """#2879: units left powered off on a stuck charger drained and never came back. The power-off lines must
         tell you to unplug, and none may say shutting down protects the battery."""

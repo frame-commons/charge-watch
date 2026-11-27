@@ -24,8 +24,10 @@ Sources, best first (field names from SteamOS issue #2879):
 
 Warnings. Each must last its whole hold time, and none fires at 95 % or above or while the battery is hot
 (it pauses charging on purpose when hot):
-  stuck         charger in QPH2 with no input (Input OK 0 + IMP Trigger 1 or QPH2 1, or QPH(2) / "QPH2 Entered"
-                with < 0.10 A in): the #2879 bug. "Exiting QPH2" right after entry cancels the entry.
+  stuck         charger in QPH2 with no input (Input OK 0 + IMP Trigger 1 or QPH2 1, or QPH(2) / "QPH2 Entered" /
+                "Entering QPH2" / "Sel: 1->2" with < 0.10 A in): the #2879 bug. "Exiting QPH2" right after entry
+                cancels the entry. Once input fell to ~0 A on entry, no input after "QPH2 Timeout, Exiting" (the
+                AICL reruns that never finish) stays "stuck" until real current comes back or it is unplugged.
   no-input      plugged in, but under 0.05 A comes in, or Input OK 0 without QPH2 (the power-bank variant)
   Low current alone counts for neither while the charger chip reads Input OK 1 and CV 1: a full or
   charge-limited battery topping off (a healthy unit on Valve's 45 W charger, #2879).
@@ -62,9 +64,12 @@ CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~
 NUM = r"(-?\d+(?:\.\d+)?)"
 PATTERNS = {
     "qph": re.compile(r"QPH\((\d+)\)"),
-    "entered": re.compile(r"\bQPH2 Entered\b"),        # logged on entry to QPH2, after its QPH(2) line (#2879)
-    "exited": re.compile(r"\bExiting QPH2\b"),        # 'Exiting QPH2 - Low Current and No Load': a healthy, full
-                                                      # unit on Valve's 45 W charger logs it right after entry (#2879)
+    # Entry into QPH2, in the forms #2879 logs show: 'QPH2 Entered' (after its QPH(2) line), 'AICL ICL at max
+    # (3000 mA) - Entering QPH2', and the switch itself 'QPH(1) - Sel: 1->2' (GallsVital's 100 W bank, 2026-11-24).
+    "entered": re.compile(r"\bQPH2 Entered\b|\bEntering QPH2\b|QPH\(\d+\) - Sel:\s*\d+\s*->\s*2\b"),
+    # Leaving it: 'Exiting QPH2 - Low Current and No Load' (a healthy, full unit on Valve's 45 W charger, right after
+    # entry) and 'QPH2 Timeout, Exiting' (the 100 W bank, 20 s after entry).
+    "exited": re.compile(r"\bExiting QPH2\b|\bQPH2 Timeout, Exiting\b"),
     "usb": re.compile(r"USB\((\d+)\) - V:\s*" + NUM + r",\s*Neg:\s*" + NUM + r";\s*Cur:\s*" + NUM + r",\s*Neg:\s*" + NUM),
     "fg": re.compile(r"FG INT - V:\s*" + NUM + r";\s*Cur:\s*" + NUM + r";\s*SOC:\s*(\d+)\s*%"),
     "chg": re.compile(r"CHG\((\d+)\) - V:\s*" + NUM + r".*?Cur:\s*" + NUM + r".*?Stat:\s*([A-Za-z][A-Za-z ]*?)\s*$"),
@@ -107,7 +112,9 @@ class BlockParser:
                 got[key] = m
         if not got:
             return out
-        if self.cur is not None and set(got) & self.seen:
+        # A repeated reading starts a new block; a second entry/exit line does not ('AICL ICL at max - Entering QPH2'
+        # then 'QPH2 Entered' is one entry, #2879).
+        if self.cur is not None and (set(got) & self.seen) - {"entered", "exited"}:
             out = self.flush() or out
         if self.cur is None:
             self._start(t)
@@ -316,6 +323,7 @@ class Rules:
     def __init__(self, **kw):
         self.o = {**DEFAULTS, **{k: v for k, v in kw.items() if v is not None}}
         self.hist, self.since, self.active = [], {}, []
+        self.qph2_dropped = False   # this plug-in, input fell to ~0 A on entering QPH2 and has not come back
 
     def _held(self, name, cond, t, hold):
         if not cond:
@@ -331,6 +339,7 @@ class Rules:
         t, soc = s["t"], s.get("soc")
         if not p:
             self.hist, self.since, self.active = [], {}, []  # an unplug restarts everything
+            self.qph2_dropped = False
             return []
         if soc is not None:
             self.hist.append((t, soc))
@@ -338,8 +347,16 @@ class Rules:
         guard = (soc is None or soc < self.o["full"]) and (s.get("bat_temp") or 0) < self.o["hot"]
         detail, usb_cur, active = s.get("detail") or {}, s.get("usb_cur"), []
         low_in_ok = topping_off(detail)     # low input current is expected then; the gauge rules below still count
-        stuck = qph2_stuck(detail) or \
-                (not low_in_ok and s.get("qph") == 2 and usb_cur is not None and usb_cur < 0.10)
+        in_qph2_at_0 = not low_in_ok and s.get("qph") == 2 and usb_cur is not None and usb_cur < 0.10
+        if in_qph2_at_0:
+            self.qph2_dropped = True
+        elif usb_cur is not None and usb_cur >= 0.10:
+            self.qph2_dropped = False
+        # After the drop the daemon leaves QPH2 again ('QPH2 Timeout, Exiting') but its AICL reruns never finish and
+        # no input comes back (GallsVital's 100 W bank, #2879): still the QPH2 failure, so it stays 'stuck'.
+        after_drop = self.qph2_dropped and not low_in_ok and (detail.get("Input OK") == 0 or
+                                                               (usb_cur is not None and usb_cur < 0.05))
+        stuck = qph2_stuck(detail) or in_qph2_at_0 or after_drop
         if self._held("stuck", guard and stuck, t, self.o["hold"]):
             active.append("stuck")
         noin = not stuck and (detail.get("Input OK") == 0 or
@@ -807,7 +824,7 @@ def load_saved(path):
                 out.append((int(e.get("__REALTIME_TIMESTAMP", "0")) / 1e6, message_text(e["MESSAGE"])))
             elif "line" in e:
                 out.append((float(e.get("t", i)), e["line"]))
-    keys = (HEADER, "QPH(", "QPH2 Entered", "USB(", "FG INT", "CHG(")
+    keys = (HEADER, "QPH", "USB(", "FG INT", "CHG(")   # "QPH" keeps the QPH2 entry and exit lines too
     return [x for x in out if any(k in x[1] for k in keys)]
 
 

@@ -56,6 +56,42 @@ QPH2_WITH_CURRENT_FULL = [
 ]
 
 
+# GallsVital, 2026-11-24: ONE headset, same cable, awake, on two Ugreen power banks that both agree 15 V / 3 A PPS
+# (SteamOS 0.5.10 beta). The 165 W bank (Nexode 55987B) keeps charging in QPH2; on the 100 W bank (Nexode PB720) input
+# current falls to ~0 A the moment QPH2 is entered while VBUS stays ~15 V, QPH2 times out after 20 s, and the next
+# AICL runs never finish: charger disabled, battery discharging. Each string is one code block of the comment, as
+# posted (the poster's own "<- repeats ..." note and "..." line included).
+# https://github.com/ValveSoftware/SteamOS/issues/2879#issuecomment-7145196219
+UGREEN_CONTRACT = """Valid=1, Voltage=15000mV, Current=3000mA   Type: [PD_PPS]"""
+# 165 W, works (no times in the post; the poster's summary: FG +1.30 A about a minute later):
+UGREEN_165W_OK = """Triggering AICL
+AICL ICL at max (3000 mA) - Entering QPH2
+QPH2 Entered
+USB(1) - V: 14.7, Neg: 15.0;  Cur:  1.20, Neg:  3.0;  Type: [PD_PPS]
+CHG HW - 0x83 FullOn"""
+# 100 W, fails: the QPH2 entry, journal time + message:
+UGREEN_100W_FAIL = """22:30:45 USB(1) - V: 15.1, Neg: 15.0;  Cur:  0.84, Neg:  3.0;  Type: [PD_PPS]
+22:30:45 CHG(1) - V:  8.4, Flt:  8.8;  Cur: -0.95, Lim:  1.0;  Stat: Charging
+22:30:46 AICL ICL at max (3000 mA) - Entering QPH2
+22:30:46 USB(1) - V: 15.5, Neg: 15.0;  Cur: -0.02, Neg:  3.0;  Type: [PD_PPS]
+22:30:46 CHG(0) - V:  8.2, Flt:  8.8;  Cur:  0.93, Lim:  1.0;  Stat: Discharging
+22:30:46 QPH(1) - Sel: 1->2; Load: 0x1
+22:31:06 QPH2 Timeout, Exiting"""
+# 100 W after the timeout, and the state while stuck (captured earlier, 22:28, same charger):
+UGREEN_100W_STUCK = """22:31:26 Triggering AICL
+22:31:26 QPH(1) - Sel: AICL; Load: 0x1   <- repeats every second, never completes
+...      QPH2 AICL Timeout (aicl_state 0x00010400), Trying anyway
+
+State while stuck (captured earlier, 22:28, same charger):
+USB(1) - V: 15.3, Neg: 15.0;  Cur: -0.02, Neg:  3.0;  Type: [PD_PPS]
+CHG(0) - V:  8.2, Flt:  8.8;  Cur:  0.39, Lim:  1.0;  Stat: Discharging
+FG INT - V: 8.150;  Cur: -0.44;  SOC: 72 %
+CHG HW - 0x07 Disabled; OC: 0, OV: 0, ST: 0"""
+# status_detailed while stuck: the poster's excerpt of the fields, not the whole file:
+UGREEN_100W_STUCK_DETAIL = """USB: 1, Input OK: 0, Buck: 0, QPH VIN OK: 0, CHG Ctrl OK: 0,
+USB UV: 0, USB OV: 0, USB Suspend: 0, IMP Trigger: 0, Temp OK: 1"""
+
+
 def secs(hms):
     h, m, s = map(int, hms.split(":"))
     return float(h * 3600 + m * 60 + s)
@@ -143,3 +179,13 @@ TYPEC_NEGOTIATION_JOURNAL = [
     ('18:02:18', 'deckard_charge_daemon', 'QPH2 Timeout, Exiting'),
     ('18:02:18', 'deckard_charge_daemon', 'aicl_complete 0'),
 ]
+
+
+def timed(text):
+    """'HH:MM:SS message' lines -> [(seconds, message)]; lines without a time are skipped."""
+    out = []
+    for line in text.splitlines():
+        hms, _, msg = line.partition(" ")
+        if hms.count(":") == 2 and hms.replace(":", "").isdigit():
+            out.append((secs(hms), msg))
+    return out

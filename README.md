@@ -137,7 +137,7 @@ A warning is pushed when it starts, then at most every 10 minutes while it lasts
 
 | Warning | What it means | What to do |
 |---|---|---|
-| **stuck** | The charger chip is in QPH2 with no input: `Input OK: 0` with `IMP Trigger: 1` (or `QPH2: 1`) in `status_detailed`, or `QPH(2)` / `QPH2 Entered` with under 0.10 A in the daemon log. This is the #2879 bug. | Reseat the cable or switch chargers. #2879 also has a workaround (a drop-in that disables QPH2); read the thread first. Don't leave it on that charger, on or off. |
+| **stuck** | The charger chip is in QPH2 with no input: `Input OK: 0` with `IMP Trigger: 1` (or `QPH2: 1`) in `status_detailed`, or `QPH(2)` / `QPH2 Entered` / `Entering QPH2` / `Sel: 1->2` with under 0.10 A in the daemon log. Once input fell to ~0 A on entering QPH2, it stays **stuck** after `QPH2 Timeout, Exiting` while no input comes back (the AICL reruns that never finish), until current returns or you unplug. This is the #2879 bug. | Reseat the cable or switch chargers. #2879 also has a workaround (a drop-in that disables QPH2); read the thread first. Don't leave it on that charger, on or off. |
 | **no-input** | Plugged in, but under 0.05 A comes in, or the charger chip refuses the input (`Input OK: 0` without QPH2). #2879 reports this with some power banks, and on stuck units that show `QPH(1) - Sel: AICL`. | Try a wall charger, or another cable. |
 | **cant-keep-up** | Current is coming in, but the battery gauge shows it losing charge anyway. | Use a stronger charger (PD, 9 V or more) or a better cable. |
 | **discharge** | The battery gauge shows it losing charge while plugged in, cause unknown. | Reseat, then switch chargers. |
@@ -145,6 +145,8 @@ A warning is pushed when it starts, then at most every 10 minutes while it lasts
 | **slow** | The charger only offers 5 V. Said once per plug-in; the headset may still charge, just slowly. | Fine when idle; use a PD charger when playing. |
 
 Not a fault: a full or charge-limited battery takes almost no current. While the charger chip reads `Input OK: 1` and `CV: 1` (holding the battery at its target voltage), low input current alone raises neither **stuck** nor **no-input**; the battery-gauge warnings still apply. A healthy unit on Valve's 45 W charger logs `QPH2 AICL Timeout`, `QPH2 Entered` and then `Exiting QPH2 - Low Current and No Load` ([#2879](https://github.com/ValveSoftware/SteamOS/issues/2879#issuecomment-6993898843)); the exit line cancels the entry.
+
+Tested on real #2879 logs (`tests/real_logs.py`), among them one headset on two Ugreen power banks that agree the same 15 V / 3 A PPS contract ([GallsVital](https://github.com/ValveSoftware/SteamOS/issues/2879#issuecomment-7145196219)): the 100 W bank, whose input drops to 0 A on entering QPH2, warns **stuck**; the 165 W bank, which keeps charging in QPH2, stays quiet.
 
 Severe warnings repeat every minute (every 30 s at 15 % or below) until fixed. You hear "Charging again" when a
 warning clears and the battery gauge shows it charging.
