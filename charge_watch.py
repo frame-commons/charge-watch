@@ -51,6 +51,8 @@ import argparse, getpass, glob, json, math, os, re, select, shlex, shutil, signa
     textwrap, threading, time, urllib.parse, urllib.request, wave
 
 DAEMON = "deckard_charge_daemon"
+TYPEC_LOGGER = "typec-logger-wrapper.sh"   # SteamOS logs the tcpm USB-C/PD state machine under this name
+LOG_LINES = 400                            # typec lines come ~40 per plug-in, so more than the daemon alone
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "charge-watch")
 CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "charge-watch", "config.json")
 
@@ -1089,8 +1091,9 @@ def os_info(root="/"):
             "build": rel.get("BUILD_ID"), "kernel": os.uname().release if hasattr(os, "uname") else None}
 
 
-def journal_lines(args, pattern=None, n=150, scrub=None):
-    """`journalctl -o json` lines as 'HH:MM:SS message' (no hostname field), filtered, scrubbed, last n."""
+def journal_lines(args, pattern=None, n=150, scrub=None, tag=False):
+    """`journalctl -o json` lines as 'HH:MM:SS message' (no hostname field), filtered, scrubbed, last n.
+    tag: put the sender (SYSLOG_IDENTIFIER) before each message, for a log that interleaves several."""
     scrub = scrub or scrubber()
     try:
         r = subprocess.run(["journalctl", "--no-pager", "-q", "-o", "json"] + args, capture_output=True, text=True,
@@ -1105,6 +1108,12 @@ def journal_lines(args, pattern=None, n=150, scrub=None):
         t, msg = e
         if pattern and not pattern.search(msg):
             continue
+        if tag:
+            try:
+                ident = json.loads(raw).get("SYSLOG_IDENTIFIER") or "?"
+            except (ValueError, AttributeError):
+                ident = "?"
+            msg = f"{ident}: {msg}"
         out.append(time.strftime("%m-%d %H:%M:%S", time.gmtime(t)) + "Z " + scrub(msg))
     return out[-n:] or ["(nothing)"]
 
@@ -1209,8 +1218,9 @@ def run_report(root="/", ask=input, say=print, guided=True, sleep_test=None, cha
     text = [f"charge-watch report, {time.strftime('%Y-%m-%d %H:%M', time.gmtime(t_start))} UTC",
             "",
             "READ THIS BEFORE YOU SHARE IT. It holds charging values from this headset's system files, the charge",
-            "daemon's and the kernel's USB-C/charger log lines from this boot, and your answers. Serial numbers,",
-            "the hostname, user name, home folder, MAC and IP addresses are removed. Nothing was sent anywhere.",
+            "daemon's, the USB-C negotiation logger's and the kernel's USB-C/charger log lines from this boot, and",
+            "your answers. Serial numbers, the hostname, user name, home folder, MAC and IP addresses are removed.",
+            "Nothing was sent anywhere.",
             "", "== Result ==", title, "", textwrap.fill(explain, 110), "",
             "== For Valve support (copy and paste; one line on purpose) ==",
             valve_text(pattern, info, f0, steps, sleep, charger), "",
@@ -1225,8 +1235,12 @@ def run_report(root="/", ask=input, say=print, guided=True, sleep_test=None, cha
                                   f"kernel {info.get('kernel')}", f"user answer, charger plugged in: "
                                                                  f"{'yes' if user_plugged else 'no/unknown'}",
              f"charger and cable (user): {charger or '-'}", ""]
-    text += ["== Charge daemon log, this boot (last 150 lines) =="]
-    text += journal_lines(["-b", "-t", DAEMON], n=150, scrub=scrub)
+    # The daemon's lines interleaved with typec-logger-wrapper.sh's, which log the USB-C/PD negotiation (CC states,
+    # VBUS, the PDOs offered and the one requested) around each QPH2 entry (brandond, SteamOS #2879). Shown only: no
+    # rule reads them until there is real-headset data on what they look like when charging fails.
+    text += [f"== Charge daemon and USB-C negotiation ({TYPEC_LOGGER}) log, this boot, in order "
+             f"(last {LOG_LINES} lines) =="]
+    text += journal_lines(["-b", "-t", DAEMON, "-t", TYPEC_LOGGER], n=LOG_LINES, scrub=scrub, tag=True)
     text += ["", "== Kernel log, USB-C and charger lines, this boot (last 150) =="]
     text += journal_lines(["-k", "-b"], KERNEL_LINES, n=150, scrub=scrub)
     ev = []

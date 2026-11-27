@@ -945,6 +945,43 @@ class Report(unittest.TestCase):
         self.assertTrue(any(p.startswith("Plug the charger into") for p in asked))
         self.assertEqual(self.pattern(text), "charging")
 
+    def test_usb_c_negotiation_lines_sit_with_the_daemon_lines(self):
+        """brandond's #2879 log: typec-logger-wrapper.sh's PD negotiation lines go in the report, in journal order
+        with the daemon's, each tagged with its sender; other senders stay out. Capture only: no rule reads them."""
+        t0 = 1795543317      # 2026-11-24 18:01:57 UTC, the excerpt's first second
+        base = {"18:01:57": 0, "18:01:58": 1, "18:02:18": 21}
+        entries = [{"__REALTIME_TIMESTAMP": str((t0 + base[t]) * 1_000_000 + i), "SYSLOG_IDENTIFIER": who,
+                    "MESSAGE": msg} for i, (t, who, msg) in enumerate(rl.TYPEC_NEGOTIATION_JOURNAL)]
+        entries.insert(3, {"__REALTIME_TIMESTAMP": str(t0 * 1_000_000 + 3), "SYSLOG_IDENTIFIER": "NetworkManager",
+                           "MESSAGE": "wifi: roamed"})
+        data = os.path.join(self.d, "journal.json")
+        with open(data, "w") as f:
+            f.write("\n".join(json.dumps(e) for e in entries) + "\n")
+        argv_log = os.path.join(self.d, "argv")
+        stub = os.path.join(self.d, "bin", "journalctl")
+        with open(stub, "w") as f:      # a journalctl that honours -t (OR of senders) and logs its arguments
+            f.write(f"#!{sys.executable}\nimport json, sys\nopen({argv_log!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                    f"a = sys.argv[1:]; want = {{a[i + 1] for i, x in enumerate(a) if x == '-t'}}\n"
+                    f"for l in open({data!r}):\n"
+                    f"    if want and json.loads(l)['SYSLOG_IDENTIFIER'] not in want: continue\n"
+                    f"    if not want and '-k' not in a: continue\n"
+                    f"    sys.stdout.write(l)\n")
+        os.chmod(stub, 0o755)
+        fx.headset(self.root)
+        text, _ = self.run_report(None, guided=False)
+        self.assertIn("-b -t deckard_charge_daemon -t typec-logger-wrapper.sh", open(argv_log).read())
+        sec = text.split("== Charge daemon and USB-C negotiation (typec-logger-wrapper.sh) log", 1)[1] \
+            .split("== Kernel log", 1)[0].strip().splitlines()[1:]
+        self.assertEqual(len(sec), len(rl.TYPEC_NEGOTIATION_JOURNAL))
+        self.assertNotIn("roamed", "\n".join(sec))
+        self.assertTrue(sec[0].endswith("Z deckard_charge_daemon: Entering QPH2 Directly"), sec[0])
+        self.assertTrue(sec[1].endswith("Z typec-logger-wrapper.sh: [ 5456.986661] CC1: 0 -> 0, CC2: 0 -> 3 "
+                                        "[state TOGGLING, polarity 0, connected]"), sec[1])
+        want = [f"{who}: {msg}" for _, who, msg in rl.TYPEC_NEGOTIATION_JOURNAL]
+        self.assertEqual([l.split("Z ", 1)[1] for l in sec], want)           # same order as the journal
+        self.assertTrue(any("Requesting PDO 3: 15000 mV, 3000 mA" in l for l in sec))
+        self.assertTrue(sec[0].startswith("11-24 18:01:57Z"))
+
     def test_summary_line_reads_back(self):
         fx.headset(self.root)
         path = cw.run_report(root=self.root, ask=self.person(plugged={}), say=lambda *_: None, out_dir=self.d,

@@ -45,7 +45,10 @@ The file has:
 - **A paragraph for Valve support**, ready to paste into a ticket.
 - **What it saw** at each step: whether the headset sees a charger, what voltage it agreed with the charger, the
   battery current, and every charging value the system exposes before and after.
-- **The charge daemon's and the kernel's USB-C/charger log lines** from this boot.
+- **The charge daemon's log lines, in order with the USB-C negotiation lines** (`typec-logger-wrapper.sh`: what
+  the charger offered, what the headset asked for, VBUS and the cable state) from this boot, plus the kernel's
+  USB-C/charger lines. The negotiation lines are only recorded, not used for the result yet: we have no logs from a
+  failing unit to say what they look like then.
 
 It runs no AI and sends nothing anywhere. Serial numbers, the hostname, your user name, home folder, and MAC and IP
 addresses are removed. **Read the file before you share it.** To share it, open a
@@ -208,7 +211,17 @@ Ours is away for repair, so this needs people with a headset. Any of these help;
    check it warns within about 2 minutes and powers off 60 s after that. Plugging in during the countdown should
    cancel it. Set it back to 5 afterwards.
 5. **If your unit has the bug:** did it warn, and was the warning right? Attach
-   `journalctl --user -u charge-watch` and `~/.local/state/charge-watch/events.jsonl`.
+   `journalctl --user -u charge-watch` and `~/.local/state/charge-watch/events.jsonl`, and the charger's side of
+   the story: `charge-watch report --quick` gathers it (scrubbed), or by hand
+
+   ```sh
+   journalctl -b | grep 'typec-logger-wrapper.sh\|deckard_charge_daemon'
+   ```
+
+   Include the lines from a minute before to a minute after the warning, or around the `Entering QPH2` /
+   `QPH2 Entered` line. The `deckard_charge_daemon` lines alone miss most of it: `typec-logger-wrapper.sh` logs the
+   USB-C power negotiation (thanks to brandond on #2879). The by-hand output carries your hostname on every line;
+   swap it out before posting.
 6. **If your unit won't charge, whatever the cause:** run `charge-watch report --sleep-test` and share the file as a
    [charging report](https://github.com/frame-commons/charge-watch/issues/new?template=charging-report.yml). Each
    one makes the patterns table better for the next person.
