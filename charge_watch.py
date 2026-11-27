@@ -28,7 +28,9 @@ Warnings. Each must last its whole hold time, and none fires at 95 % or above or
                 "Entering QPH2" / "Sel: 1->2" with < 0.10 A in): the #2879 bug. "Exiting QPH2" right after entry
                 cancels the entry. Once input fell to ~0 A on entry, no input after "QPH2 Timeout, Exiting" (the
                 AICL reruns that never finish) stays "stuck" until real current comes back or it is unplugged.
-  no-input      plugged in, but under 0.05 A comes in, or Input OK 0 without QPH2 (the power-bank variant)
+  no-input      plugged in, but under 0.05 A comes in, or Input OK 0 without QPH2 (the power-bank variant), or
+                pm8550b-charger aicl_state 66560 with its online 0: one tester's 50 mA signature (#2879), named in a
+                written "likely" note (status, notification, push), never spoken; skipped where the file is missing
   Low current alone counts for neither while the charger chip reads Input OK 1 and CV 1: a full or
   charge-limited battery topping off (a healthy unit on Valve's 45 W charger, #2879).
   cant-keep-up  the gauge shows the battery losing charge while real current comes in: charger too weak
@@ -199,6 +201,32 @@ def topping_off(detail):
     return bool(detail) and detail.get("Input OK") == 1 and detail.get("CV") == 1
 
 
+# One tester's signature on #2879 (CameronGBell, an INIU B64 bank, 2026-11-27): after the switch to 15 V the
+# PM8550B charger's input stays at its 50 mA minimum, and pm8550b-charger/aicl_state reads 66560 while its online
+# reads 0. Not confirmed on other units, and aicl_state may not exist on every kernel: read only if it is there.
+CHARGER = "pm8550b-charger"
+AICL_FLOOR = 66560
+LIKELY = {
+    "aicl-50ma": "Likely match, from one tester's report only: the charger's input looks stuck at its 50 mA "
+                 "minimum after the switch to 15 V (pm8550b-charger aicl_state 66560, online 0). That tester, on "
+                 "a power bank, posted a possible workaround on SteamOS #2879: "
+                 "https://github.com/ValveSoftware/SteamOS/issues/2879#issuecomment-7223902695 . It needs "
+                 "Developer Mode, sudo and an unsigned kernel module; charge-watch does not run or include it. "
+                 "Read the thread before trying it.",
+}
+
+
+def aicl_floor(s):
+    """The one-tester 50 mA signature: aicl_state 66560 while the charger chip is offline. Whether a cable or bank
+    is attached is the caller's check (plugged() / seen())."""
+    return s.get("aicl_state") == AICL_FLOOR and s.get("chg_online") == 0
+
+
+def likely(s):
+    """The id of a named likely cause for this sample (a key of LIKELY), or None."""
+    return "aicl-50ma" if aicl_floor(s) else None
+
+
 def read_sysfs(root="/sys/class/power_supply", run_dir="/run/deckardcharger", typec=None):
     """The battery's fuel gauge (preferred over the charger chip), whether a USB supply is online, the offered
     voltage, and the charger chip's status_detailed if present.
@@ -226,6 +254,12 @@ def read_sysfs(root="/sys/class/power_supply", run_dir="/run/deckardcharger", ty
         s["bat_status"] = _read(os.path.join(d, "status"))
         s["bat_cur"] = _num(_read(os.path.join(d, "current_now")), 1e6)
         s["bat_temp"] = _num(_read(os.path.join(d, "temp")), 10)
+    aicl = _num(_read(os.path.join(root, CHARGER, "aicl_state")))   # None when missing or unreadable
+    if aicl is not None:
+        s["aicl_state"] = int(aicl)
+        on = _num(_read(os.path.join(root, CHARGER, "online")))
+        if on is not None:
+            s["chg_online"] = int(on)
     if _read(os.path.join(run_dir, "ac_status")) == "Connected":
         online = True
     m = re.search(r"Voltage=(\d+)mV", _read(os.path.join(run_dir, "typec_contract")) or "")
@@ -240,7 +274,7 @@ def read_sysfs(root="/sys/class/power_supply", run_dir="/run/deckardcharger", ty
 
 def merge_sysfs(s, sysfs):
     """Add the fuel gauge, temperature and charger-chip detail to a daemon block."""
-    for k in ("bat_status", "bat_cur", "bat_temp", "detail"):
+    for k in ("bat_status", "bat_cur", "bat_temp", "detail", "aicl_state", "chg_online"):
         if sysfs.get(k) is not None:
             s.setdefault(k, sysfs[k])
     if "usb_online" not in s and "usb_online" in sysfs:
@@ -360,7 +394,7 @@ class Rules:
         if self._held("stuck", guard and stuck, t, self.o["hold"]):
             active.append("stuck")
         noin = not stuck and (detail.get("Input OK") == 0 or
-                              (not low_in_ok and usb_cur is not None and usb_cur < 0.05))
+                              (not low_in_ok and (aicl_floor(s) or usb_cur is not None and usb_cur < 0.05)))
         if self._held("no-input", guard and noin, t, self.o["hold"]):
             active.append("no-input")
         cur = battery_current(s)
@@ -661,11 +695,12 @@ def message(kind, opts=None):
 
 
 def alert(kind, mode="auto", say_cmd=None, volume_floor=DEFAULTS["volume_floor"], beeps=DEFAULTS["beeps"], text=None,
-          voice="auto", spoken=None):
+          voice="auto", spoken=None, note=None):
     """The alarm (loud: see Loud), a desktop notification where one is shown, and speech if a speech command
-    exists. mode: auto | chime | speech | print. Never raises."""
+    exists. mode: auto | chime | speech | print. `note` is written (printed, in the notification), never spoken.
+    Never raises."""
     msg = text or message(kind)
-    print(f"{time.strftime('%H:%M:%S')} {kind}: {msg}", flush=True)
+    print(f"{time.strftime('%H:%M:%S')} {kind}: {msg}" + (f"\n  {note}" if note else ""), flush=True)
     if mode == "print":
         return
     calm = kind in ("ok", "slow", "shutdown-cancel")
@@ -682,7 +717,7 @@ def alert(kind, mode="auto", say_cmd=None, volume_floor=DEFAULTS["volume_floor"]
                         os.unlink(wav)
                 if shutil.which("notify-send"):
                     _run_quiet(["notify-send", "-a", "charge-watch", "-u", "normal" if calm else "critical",
-                                "Steam Frame: " + TITLES.get(kind, kind), msg], 10)
+                                "Steam Frame: " + TITLES.get(kind, kind), msg + (f"\n{note}" if note else "")], 10)
             if mode in ("auto", "speech"):
                 speak(spoken or [kind], msg, say_cmd, voice)
     except (OSError, subprocess.SubprocessError) as e:
@@ -952,7 +987,12 @@ def collect(root="/", scrub=None):
 def facts(snap):
     """What a snapshot says, in the few terms the diagnosis needs."""
     f = {"soc": None, "bat_status": None, "bat_cur": None, "charge_mah": None, "usb_online": False,
-         "partner": False, "contract_v": None, "pdos": [], "detail": {}, "vbus_v": None}
+         "partner": False, "contract_v": None, "pdos": [], "detail": {}, "vbus_v": None,
+         "aicl_state": None, "chg_online": None}
+    ch = f"sys/class/power_supply/{CHARGER}/"
+    f["aicl_state"] = (lambda n: int(n) if n is not None else None)(_num(snap.get(ch + "aicl_state")))
+    if f["aicl_state"] is not None:
+        f["chg_online"] = (lambda n: int(n) if n is not None else None)(_num(snap.get(ch + "online")))
     gauges = sorted(k.rsplit("/", 1)[0] for k in snap if k.startswith("sys/class/power_supply/") and
                     k.endswith("/type") and snap[k] == "Battery" and "charger" not in k)
     gauges.sort(key=lambda g: ("max1720x" not in g, g))
@@ -1040,6 +1080,15 @@ FINDINGS = {
         "taking input. Reseat the cable or switch chargers. #2879 has a workaround (a root change: read the "
         "thread first). Don't let it reach 0 %, and don't leave it powered off on that charger: units in "
         "#2879 drained that way and never came back. Unplug it."),
+    "aicl-50ma": (
+        "Likely: the charger input is stuck at its 50 mA minimum (one tester's signature, #2879)",
+        "The headset sees the charger, but its charger chip reads aicl_state 66560 while offline (online 0). "
+        "One tester on SteamOS #2879 reported exactly this on a power bank: after the switch to 15 V the input "
+        "stays at its 50 mA minimum. It is not confirmed on other units, so take it as a likely match. That "
+        "tester posted a possible workaround, which needs Developer Mode, sudo and an unsigned kernel module "
+        "(charge-watch does not run or include it): "
+        "https://github.com/ValveSoftware/SteamOS/issues/2879#issuecomment-7223902695 . Meanwhile try a wall "
+        "charger and another cable."),
     "input-refused": (
         "The headset sees the charger but refuses its power",
         "The charger chip reports no usable input, without the QPH2 state. #2879 reports this with some power "
@@ -1080,6 +1129,8 @@ def diagnose(steps, user_plugged=None, sleep=None):
         return "unplugged"
     if any(qph2_stuck(f["detail"]) for f in allf):
         return "qph2-stuck"
+    if any(aicl_floor(f) and seen(f) for f in allf):
+        return "aicl-50ma"
     replug = [f for label, f in steps if label.startswith("plugged")] or [last]
     if user_plugged and not any(seen(f) for f in replug):
         if sleep and sleep.get("charged"):
@@ -1149,6 +1200,9 @@ def valve_text(pattern, info, f0, steps, sleep, charger):
                         "USB-C partner, no PD contract.",
         "qph2-stuck": "The charger chip enters QPH2 and stops taking input (status_detailed: Input OK 0 with IMP Trigger 1), "
                       "so the battery drains while plugged in. This matches SteamOS issue #2879.",
+        "aicl-50ma": "The headset sees the charger, but pm8550b-charger/aicl_state reads 66560 while its online "
+                     "reads 0: the input appears stuck at the 50 mA minimum after the switch to 15 V, as one tester "
+                     "reported on SteamOS issue #2879 (comment 7223902695).",
         "input-refused": "The headset sees the charger, but the charger chip reports no usable input "
                          "(status_detailed: Input OK 0).",
         "pd-not-negotiated": "The charger offers more than 5 V, but the headset never negotiates above 5 V.",
@@ -1679,6 +1733,7 @@ def cmd_status(a):
     act = Rules(hold=0, drain_hold=0, slow_hold=0).step(s) if p else []
     r = {"source": s.get("src"), "sample": s, "plugged": bool(p), "verdict": act or ["ok"],
          "messages": [MESSAGES[k] for k in act], "note": note,
+         "likely": (lambda w: {"id": w, "text": LIKELY[w]} if w else None)(likely(s) if set(act) & set(SEVERE) else None),
          "settings": {**{k: o[k] for k in SETTINGS}, "push": push_services(cfg), "speech": speech_path(o["voice"], _say(o))}}
     if a.json:
         print(json.dumps(r))
@@ -1687,6 +1742,8 @@ def cmd_status(a):
         print(("verdict: " + ", ".join(r["verdict"])) if p else "verdict: not plugged in")
         for m in r["messages"]:
             print("  " + m)
+        if r["likely"]:
+            print("  " + r["likely"]["text"])
         print("settings: " + describe_settings(o, cfg))
     return 1 if set(act) - {"slow"} else 0
 
@@ -1740,13 +1797,17 @@ def cmd_run(a):
 
     def fire(k, s):
         text = message(k, o)
-        log_event({"t": time.time(), "event": "alert", "alert": k, "sample": s})
+        why = likely(s) if k in SEVERE else None
+        note = LIKELY[why] if why else None
+        log_event({"t": time.time(), "event": "alert", "alert": k, "sample": s, **({"likely": why} if why else {})})
         snapshot.step(k)
         th = None
         if push_services(cfg) and gate.allow(s["t"], k):
-            th = threading.Thread(target=push, args=(k, text, cfg, s.get("soc")), daemon=True)
+            th = threading.Thread(target=push, args=(k, text + (" " + note if note else ""), cfg, s.get("soc")),
+                                  daemon=True)
             th.start()
-        alert(k, o["alert"], _say(o), o["volume_floor"], 1 if k == "poweroff" else o["beeps"], text=text, voice=o["voice"])
+        alert(k, o["alert"], _say(o), o["volume_floor"], 1 if k == "poweroff" else o["beeps"], text=text, voice=o["voice"],
+              note=note)
         return th
 
     naps = SleepNote()

@@ -427,6 +427,97 @@ class Sysfs(unittest.TestCase):
             self.assertIn("discharge", r["verdict"]); self.assertIn("slow", r["verdict"])
 
 
+class Aicl50mA(unittest.TestCase):
+    """One tester's #2879 signature (comment 7223902695): pm8550b-charger/aicl_state 66560 with its online 0 while a
+    bank is attached. Read-only, named as a likely match, and skipped quietly where the attribute is missing."""
+    LINK = "https://github.com/ValveSoftware/SteamOS/issues/2879#issuecomment-7223902695"
+
+    def status(self, d):
+        cw.latest_daemon_sample = lambda: None  # no journal in the test
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = cw.main(["status", "--json", "--sysfs", d])
+        return rc, json.loads(out.getvalue())
+
+    def report_pattern(self, aicl, **kw):
+        root = tempfile.mkdtemp()
+        fx.headset(root, aicl=aicl, **kw)
+        return cw.diagnose([("plugged in", cw.facts(cw.collect(root)))], user_plugged=True)
+
+    def test_match(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx.sysfs(d, soc=40, status="Discharging", bat_ua=-300_000, aicl=(66560, 0))
+            s = cw.read_sysfs(d, run_dir=os.path.join(d, "none"))
+            self.assertEqual((s["aicl_state"], s["chg_online"]), (66560, 0))
+            self.assertEqual(cw.likely(s), "aicl-50ma")
+            rc, r = self.status(d)
+            self.assertEqual(rc, 1); self.assertIn("no-input", r["verdict"])
+            self.assertEqual(r["likely"]["id"], "aicl-50ma")
+            text = r["likely"]["text"]
+            self.assertIn(self.LINK, text); self.assertIn("one tester", text)
+            for need in ("Developer Mode", "sudo", "unsigned kernel module"):
+                self.assertIn(need, text)
+        self.assertEqual(self.report_pattern((66560, 0), bat_ua=-300_000), "aicl-50ma")
+        self.assertIn(self.LINK, cw.FINDINGS["aicl-50ma"][1])
+
+    def test_match_raises_no_input_from_sysfs_alone(self):
+        """sysfs-only mode has no input-current reading: the signature by itself is enough for no-input."""
+        with tempfile.TemporaryDirectory() as d:
+            fx.sysfs(d, soc=40, status="Charging", bat_ua=10_000, aicl=(66560, 0))
+            s = cw.read_sysfs(d, run_dir=os.path.join(d, "none"))
+            self.assertEqual(cw.Rules(hold=0, drain_hold=0, slow_hold=0).step(s), ["no-input"])
+
+    def test_daemon_block_carries_it_through_merge(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx.sysfs(d, aicl=(66560, 0))
+            s = cw.merge_sysfs({"t": 1, "src": "daemon", "usb_online": 1, "usb_v": 15.0, "usb_cur": 0.05},
+                               cw.read_sysfs(d, run_dir=os.path.join(d, "none")))
+            self.assertEqual(cw.likely(s), "aicl-50ma")
+
+    def test_non_match(self):
+        for aicl in ((66560, 1), (12345, 0), (0, 0)):
+            with tempfile.TemporaryDirectory() as d:
+                fx.sysfs(d, soc=60, aicl=aicl)
+                s = cw.read_sysfs(d, run_dir=os.path.join(d, "none"))
+                self.assertIsNone(cw.likely(s), aicl)
+                rc, r = self.status(d)
+                self.assertEqual((rc, r["verdict"], r["likely"]), (0, ["ok"], None), aicl)
+            self.assertEqual(self.report_pattern(aicl), "charging", aicl)
+        # the signature with nothing attached is not this fault: nothing seen stays "not detected"
+        with tempfile.TemporaryDirectory() as d:
+            fx.sysfs(d, online=0, aicl=(66560, 0))
+            rc, r = self.status(d)
+            self.assertFalse(r["plugged"]); self.assertIsNone(r["likely"])
+        self.assertEqual(self.report_pattern((66560, 0), online=0, partner=False), "not-detected")
+
+    def test_attribute_absent_or_unreadable(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx.sysfs(d, soc=60)                                         # no pm8550b-charger at all
+            s = cw.read_sysfs(d, run_dir=os.path.join(d, "none"))
+            self.assertNotIn("aicl_state", s); self.assertIsNone(cw.likely(s))
+            self.assertEqual(self.status(d)[1]["verdict"], ["ok"])
+        with tempfile.TemporaryDirectory() as d:
+            fx.sysfs(d, soc=60, aicl=(66560, 0))
+            os.unlink(os.path.join(d, "pm8550b-charger/aicl_state"))   # the charger is there, the attribute isn't
+            s = cw.read_sysfs(d, run_dir=os.path.join(d, "none"))
+            self.assertNotIn("aicl_state", s); self.assertIsNone(cw.likely(s))
+        if os.geteuid() != 0:
+            with tempfile.TemporaryDirectory() as d:
+                fx.sysfs(d, soc=60, aicl=(66560, 0))
+                os.chmod(os.path.join(d, "pm8550b-charger/aicl_state"), 0)
+                s = cw.read_sysfs(d, run_dir=os.path.join(d, "none"))
+                self.assertNotIn("aicl_state", s)
+                self.assertEqual(self.status(d)[1]["verdict"], ["ok"])
+        self.assertEqual(self.report_pattern(None), "charging")
+
+    def test_alert_writes_the_note_but_never_speaks_it(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cw.alert("no-input", mode="print", note=cw.LIKELY["aicl-50ma"])
+        self.assertIn(self.LINK, out.getvalue())
+        self.assertNotIn("2879", cw.SPOKEN["no-input"])
+
+
 class RunDir(unittest.TestCase):
     def test_typec_contract_and_ac_status(self):
         with tempfile.TemporaryDirectory() as d:

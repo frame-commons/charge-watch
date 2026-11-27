@@ -37,8 +37,11 @@ def journal(blocks, t0=1_800_000_000.0, every=20.0, fmt="journalctl"):
     return "\n".join(out) + "\n"
 
 
-def sysfs(root, soc=50, status="Charging", online=1, volts=15_000_000, bat_ua=500_000, temp_dc=300, detail=None):
-    """A fake /sys/class/power_supply: a fuel gauge, a charger chip that always claims 'Charging', a USB source."""
+def sysfs(root, soc=50, status="Charging", online=1, volts=15_000_000, bat_ua=500_000, temp_dc=300, detail=None,
+          aicl=None):
+    """A fake /sys/class/power_supply: a fuel gauge, a charger chip that always claims 'Charging', a USB source.
+    aicl=(aicl_state, online) adds a pm8550b-charger with those two files (the #2879 50 mA signature is
+    (66560, 0)); None leaves it out, as on kernels without the attribute."""
     for d in ("max1720x_bat_0-00", "pm0000-charger", "tcpm-source-psy-0"):
         os.makedirs(os.path.join(root, d), exist_ok=True)
     def w(p, v):
@@ -50,11 +53,14 @@ def sysfs(root, soc=50, status="Charging", online=1, volts=15_000_000, bat_ua=50
     det = {"Input OK": 1, "IMP Trigger": 0, "QPH2": 0, "Buck OK": 1, **(detail or {})}
     w("pm0000-charger/status_detailed", "\n".join(f"{k}: {v}" for k, v in det.items()))
     w("tcpm-source-psy-0/type", "USB"); w("tcpm-source-psy-0/online", online); w("tcpm-source-psy-0/voltage_now", volts)
+    if aicl is not None:
+        os.makedirs(os.path.join(root, "pm8550b-charger"), exist_ok=True)
+        w("pm8550b-charger/aicl_state", aicl[0]); w("pm8550b-charger/online", aicl[1])
     return root
 
 
 def headset(root, soc=50, online=1, partner=True, contract_v=15.0, pdos=((5, 3), (9, 3), (15, 3)), bat_ua=500_000,
-            charge_uah=2_000_000, detail=None, serial="ABC123SERIAL", build="20261106.1"):
+            charge_uah=2_000_000, detail=None, serial="ABC123SERIAL", build="20261106.1", aicl=None):
     """A fake root: power_supply (via sysfs()), typec, usb_power_delivery, /run/deckardcharger, /etc/os-release.
     Call again on the same root to change it (unplug, plug in, sleep)."""
     import shutil
@@ -62,7 +68,7 @@ def headset(root, soc=50, online=1, partner=True, contract_v=15.0, pdos=((5, 3),
         shutil.rmtree(os.path.join(root, d), ignore_errors=True)
     ps = os.path.join(root, "sys/class/power_supply")
     sysfs(ps, soc=soc, online=online, volts=int((contract_v or 5) * 1e6) if online else 0, bat_ua=bat_ua,
-          detail=detail)
+          detail=detail, aicl=aicl)
 
     def w(p, v):
         p = os.path.join(root, p)
