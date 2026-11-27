@@ -1033,5 +1033,158 @@ class ReportsTable(unittest.TestCase):
             self.assertEqual(rt.main(["check"]), 1)
 
 
+class Collect(unittest.TestCase):
+    """charge-watch collect: a stub journalctl that honours -t, _TRANSPORT=kernel and records its arguments."""
+
+    def setUp(self):
+        import shutil
+        self.d = tempfile.mkdtemp(prefix="cw-collect-")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.root = fx.headset(os.path.join(self.d, "root"), pdos=((5, 3), (9, 3), (15, 3), (20, 5)))
+        pps = "sys/class/usb_power_delivery/pd0/source-capabilities/5:programmable_supply/"
+        for f, v in (("minimum_voltage", "3300mV"), ("maximum_voltage", "21000mV"), ("maximum_current", "5000mA"),
+                     ("pps_power_limited", "0")):
+            p = os.path.join(self.root, pps + f)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as fh:
+                fh.write(v + "\n")
+        host = cw.socket.gethostname()
+        ts = lambda t: str(int(t * 1e6))  # noqa: E731
+        ev = [{"__REALTIME_TIMESTAMP": ts(1763500000), "SYSLOG_IDENTIFIER": "deckard_charge_daemon",
+               "MESSAGE": "USB(1) - V: 15.1, Neg: 15.0;  Cur: -0.02, Neg:  3.0;  Type: [PD_PPS]"},
+              {"__REALTIME_TIMESTAMP": ts(1763500001), "SYSLOG_IDENTIFIER": "typec-logger-wrapper.sh",
+               "_HOSTNAME": host, "MESSAGE": f"[ 5457.18] state change SNK_DEBOUNCED -> SNK_ATTACHED on {host}"},
+              {"__REALTIME_TIMESTAMP": ts(1763500002), "SYSLOG_IDENTIFIER": "typec-logger-wrapper.sh",
+               "MESSAGE": "[ 5457.30] PDO 5: type 3, 3300-21000 mV, 5000 mA [PPS] from aa:bb:cc:dd:ee:ff"}]
+        kern = [{"__REALTIME_TIMESTAMP": ts(1763500001), "MESSAGE": "tcpm: VBUS on"},
+                {"__REALTIME_TIMESTAMP": ts(1763500001), "MESSAGE": "wifi: roamed to 203.0.113.9"}]
+        bin_ = os.path.join(self.d, "bin"); os.makedirs(bin_)
+        self.argsf = os.path.join(self.d, "args")
+        with open(os.path.join(self.d, "daemon.json"), "w") as f:
+            f.write("\n".join(json.dumps(e) for e in ev) + "\n")
+        with open(os.path.join(self.d, "kernel.json"), "w") as f:
+            f.write("\n".join(json.dumps(e) for e in kern) + "\n")
+        with open(os.path.join(bin_, "journalctl"), "w") as f:
+            f.write(f"""#!/bin/sh
+echo "$*" >> {self.argsf}
+case "$*" in *_TRANSPORT=kernel*) cat {self.d}/kernel.json;; *-t\\ deckard_charge_daemon*) cat {self.d}/daemon.json;; esac
+""")
+        os.chmod(os.path.join(bin_, "journalctl"), 0o755)
+        env = unittest.mock.patch.dict(os.environ, {"PATH": bin_ + os.pathsep + os.environ["PATH"]})
+        env.start(); self.addCleanup(env.stop)
+        self.state = os.path.join(self.d, "state"); os.makedirs(self.state)
+        st = unittest.mock.patch.object(cw, "STATE_DIR", self.state)
+        st.start(); self.addCleanup(st.stop)
+
+    def bundle(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(cw.main(["collect", "--root", self.root, "--out", self.d] + list(argv)), 0)
+        path = out.getvalue().strip()
+        self.assertTrue(path.startswith(self.d) and path.endswith(".tar.gz"), path)
+        import tarfile
+        with tarfile.open(path) as tar:
+            members = tar.getmembers()
+            files = {m.name.split("/", 1)[1]: tar.extractfile(m).read().decode() for m in members}
+        return path, members, files, err.getvalue()
+
+    def test_bundle_holds_both_logs_pd_caps_and_sysfs_scrubbed(self):
+        path, members, files, _ = self.bundle()
+        self.assertEqual(sorted(files), ["README.txt", "events.txt", "journal.txt", "kernel.txt", "pd.txt",
+                                         "sysfs.txt", "system.txt"])
+        top = {m.name.split("/")[0] for m in members}
+        self.assertEqual(top, {os.path.basename(path)[:-len(".tar.gz")]})
+        for m in members:                                    # no user or group names in the archive
+            self.assertEqual((m.uid, m.gid, m.uname, m.gname), (0, 0, "", ""))
+        j = files["journal.txt"]
+        self.assertIn("deckard_charge_daemon: USB(1) - V: 15.1", j)
+        self.assertIn("typec-logger-wrapper.sh: [ 5457.18] state change SNK_DEBOUNCED -> SNK_ATTACHED", j)
+        self.assertLess(j.index("deckard_charge_daemon"), j.index("SNK_ATTACHED"))   # in time order
+        blob = "\n".join(files.values())
+        host = cw.socket.gethostname()
+        if len(host) > 2:
+            self.assertNotRegex(blob, r"\b%s\b" % host)
+        self.assertNotIn("aa:bb:cc:dd:ee:ff", blob)
+        self.assertNotIn("203.0.113.9", blob)
+        self.assertNotIn("ABC123SERIAL", blob)
+        self.assertIn("tcpm: VBUS on", files["kernel.txt"])
+        self.assertNotIn("wifi", files["kernel.txt"])
+        pd = files["pd.txt"]
+        self.assertIn("PPS offered: yes, 3.3-21 V, up to 5 A (PPS)", pd)
+        self.assertIn("pd0 source 4:fixed_supply: 20 V, up to 5 A", pd)
+        self.assertIn("Agreed contract: 15 V", pd)
+        self.assertIn("sys/class/power_supply/max1720x_bat_0-00/capacity = 50", files["sysfs.txt"])
+        self.assertIn("build: 20261106.1", files["system.txt"])
+        with open(self.argsf) as f:
+            calls = f.read().splitlines()
+        logs = [c for c in calls if "deckard_charge_daemon" in c]
+        self.assertEqual(len(logs), 1)
+        self.assertIn("-t typec-logger-wrapper.sh", logs[0])
+        self.assertNotIn(" -b", logs[0])                     # the window may be in an earlier boot
+        since = int(logs[0].split("--since @")[1].split()[0]); until = int(logs[0].split("--until @")[1].split()[0])
+        self.assertAlmostEqual(until - since, 300, delta=2)
+
+    def test_last_centres_the_window_on_the_last_not_charging_warning(self):
+        import time as _t
+        t = _t.time() - 3600
+        with open(os.path.join(self.state, "events.jsonl"), "w") as f:
+            for e in ({"t": t - 50, "event": "alert", "alert": "stuck"},
+                      {"t": t, "event": "alert", "alert": "no-input"},
+                      {"t": t + 100, "event": "alert", "alert": "slow"},       # not a not-charging warning
+                      {"t": t - 9000, "event": "start"}):
+                f.write(json.dumps(e) + "\n")
+        _, _, files, _ = self.bundle("--last", "--minutes", "2")
+        with open(self.argsf) as f:
+            call = [c for c in f.read().splitlines() if "deckard_charge_daemon" in c][0]
+        self.assertAlmostEqual(int(call.split("--since @")[1].split()[0]), t - 120, delta=1)
+        self.assertAlmostEqual(int(call.split("--until @")[1].split()[0]), t + 120, delta=1)
+        self.assertIn("either side of the last not-charging warning", files["README.txt"])
+        self.assertIn('"no-input"', files["events.txt"])
+        self.assertNotIn('"start"', files["events.txt"])           # outside the window
+
+    def test_last_with_no_warning_falls_back_to_now(self):
+        _, _, files, err = self.bundle("--last")
+        self.assertIn("no not-charging warning", err)
+        self.assertIn("(the last 5 min)", files["README.txt"])
+
+    def test_no_charger_says_pps_unknown(self):
+        fx.headset(self.root, online=0, partner=False)
+        _, _, files, _ = self.bundle()
+        self.assertIn("PPS offered: unknown", files["pd.txt"])
+
+    def test_brandonds_posted_negotiation_log_comes_through_whole_and_in_order(self):
+        base = 1764007317  # 2025-11-24 18:01:57 UTC; only the order and the text matter
+        with open(os.path.join(self.d, "daemon.json"), "w") as f:
+            for i, (_, tag, msg) in enumerate(rl.TYPEC_NEGOTIATION_JOURNAL):
+                f.write(json.dumps({"__REALTIME_TIMESTAMP": str((base + i) * 1_000_000), "SYSLOG_IDENTIFIER": tag,
+                                    "MESSAGE": msg}) + "\n")
+        _, _, files, _ = self.bundle()
+        got = [ln.split("Z ", 1)[1] for ln in files["journal.txt"].splitlines()]
+        self.assertEqual(got, [f"{tag}: {msg}" for _, tag, msg in rl.TYPEC_NEGOTIATION_JOURNAL])
+
+    def test_auto_collect_is_off_by_default_and_rate_limited(self):
+        made = []
+        clock = [0.0]
+        off = cw.AutoCollect(False, bundle=lambda: made.append(1) or "x")
+        self.assertIsNone(off.step("stuck"))
+        on = cw.AutoCollect(True, every=3600, clock=lambda: clock[0], bundle=lambda: made.append(1) or "x")
+        self.assertIsNone(on.step("slow"))                    # not a not-charging warning
+        on.step("stuck").join(5)
+        self.assertIsNone(on.step("no-input"))                # within the hour
+        clock[0] = 3601
+        on.step("no-input").join(5)
+        self.assertEqual(len(made), 2)
+        with open(os.path.join(self.state, "events.jsonl")) as f:
+            ev = [json.loads(x) for x in f]
+        self.assertEqual([(e["event"], e["alert"]) for e in ev], [("collected", "stuck"), ("collected", "no-input")])
+
+    def test_auto_collect_failure_never_raises(self):
+        def boom():
+            raise OSError("disk full")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            cw.AutoCollect(True, bundle=boom).step("stuck").join(5)
+        self.assertIn("collect failed: disk full", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

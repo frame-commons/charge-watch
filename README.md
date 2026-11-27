@@ -59,6 +59,34 @@ its pattern, SteamOS build, charger, and sleep result, nothing else.
 While the service runs, it also notes each time the headset was asleep and what the battery did meanwhile (in
 `events.jsonl`, which the report includes).
 
+## Reporting to SteamOS #2879: `charge-watch collect`
+
+On [#2879](https://github.com/ValveSoftware/SteamOS/issues/2879#issuecomment-7174921489) a developer asked for the
+`typec-logger-wrapper.sh` and `deckard_charge_daemon` logs for a couple of minutes around plugging in the charger,
+and whether the charger offers USB PD PPS and at what voltages. `collect` saves exactly that, with no questions:
+
+```
+charge-watch collect                 # the last 5 minutes: plug the charger in, wait 2-3 minutes, then run it
+charge-watch collect --last          # 5 minutes either side of charge-watch's last not-charging warning
+charge-watch collect --minutes 10    # a longer window
+```
+
+It prints the path of one `~/charge-watch-logs-<UTC time>.tar.gz` holding: `journal.txt` (the charge daemon and the
+USB-C/PD negotiation log, interleaved in time order), `kernel.txt` (the kernel's USB-C and charger lines),
+`pd.txt` (every PD capability the charger offers, PPS ranges included, and the agreed contract), `sysfs.txt`
+(power_supply, typec, usb_power_delivery, `/run/deckardcharger`), `system.txt` (SteamOS version, build, kernel) and
+`events.txt` (charge-watch's own warnings in the window). It is scrubbed like a report (serial numbers, hostname,
+user name, home folder, MAC and IP addresses removed) and sends nothing. Read it, then attach it to #2879 or your
+Valve ticket, with your charger's make and model. `pd.txt` and `sysfs.txt` are the state when you run it, so keep
+the charger plugged in until then.
+
+To have one made automatically when a not-charging warning fires (at most once an hour), set
+`"collect_on_alert": true` in `config.json`. It is off by default because each one is a new file in your home folder.
+
+**Not yet run on a real headset** (ours is away for repair). It is tested on fixture logs and fake sysfs trees,
+and the log names come from logs posted on #2879. If the archive comes out empty or wrong on your headset, please
+open an issue.
+
 ## Settings
 
 The installer writes `~/.config/charge-watch/config.json`. Edit it, then `systemctl --user restart charge-watch`.
@@ -160,6 +188,7 @@ charge-watch replay FILE [--json] [--shutdown-at PCT]   run the rules over a sav
 charge-watch test-alert [--push]                 play the warning once (and send a test push)
 charge-watch test-shutdown                       play the shutdown warning; shows the power-off command, runs nothing
 charge-watch report [--sleep-test] [--quick]     the guided check: one text file with a result and a Valve paragraph
+charge-watch collect [--last] [--minutes N]      the raw logs, PD capabilities and sysfs state, one .tar.gz for #2879
 ```
 
 Command-line options override `config.json`; `charge-watch run --help` lists them all (the rule timings `--hold`,
@@ -193,7 +222,8 @@ happened before a headset died.
 Nothing leaves the headset unless you set up phone push. Then each push carries the message text and battery % (a
 generic webhook also gets the warning's name and the time), and pushes happen only when charge-watch says something. No telemetry. It writes one local log of its warnings,
 `~/.local/state/charge-watch/events.jsonl`.
-`charge-watch report` writes one file in your home folder and sends nothing; you decide whether to share it.
+`charge-watch report` and `charge-watch collect` each write one file in your home folder and send nothing; you decide
+whether to share it.
 
 ## Testing it, please
 

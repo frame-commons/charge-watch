@@ -8,6 +8,7 @@
   charge-watch test-alert [--push]      play the warning once (and send a test push), to check it reaches you
   charge-watch test-shutdown            play the low-battery shutdown warning; shows the power-off command, runs nothing
   charge-watch report [--sleep-test]    guided unplug/plug check (and sleep test) -> one text file to read and share
+  charge-watch collect [--last]         the raw charge daemon + USB-C/PD logs, PD capabilities, sysfs -> one .tar.gz
 
 Sources, best first (field names from SteamOS issue #2879):
   1. The charge daemon's status block, logged every ~20 s by deckard_charge_daemon. The lines come in any order;
@@ -47,8 +48,8 @@ watch or warn, and #2879 has units that died in exactly those states.
 Nothing leaves the device unless you set up push; then only the warning text and battery % go to the service you
 name. Events go to ~/.local/state/charge-watch/events.jsonl.
 """
-import argparse, getpass, glob, json, math, os, re, select, shlex, shutil, signal, socket, struct, subprocess, sys, tempfile, \
-    textwrap, threading, time, urllib.parse, urllib.request, wave
+import argparse, getpass, glob, io, json, math, os, re, select, shlex, shutil, signal, socket, struct, subprocess, sys, \
+    tarfile, tempfile, textwrap, threading, time, urllib.parse, urllib.request, wave
 
 DAEMON = "deckard_charge_daemon"
 TYPEC_LOGGER = "typec-logger-wrapper.sh"   # SteamOS logs the tcpm USB-C/PD state machine under this name
@@ -1334,6 +1335,199 @@ class SleepNote:
         return ev
 
 
+# ---------- collect: the raw logs a SteamOS developer asks for, in one archive (charge-watch collect) ----------
+# On #2879 a developer asked for the `typec-logger-wrapper.sh` and `deckard_charge_daemon` logs "for a couple minutes
+# around when you connect" the charger, and whether the source offers PPS and at what voltages. `collect` saves
+# exactly that for a time window, plus the sysfs state and the PD source capabilities, scrubbed like a report.
+# No questions, no network, no model. Not yet run on a real headset (see the README).
+
+COLLECT_TAGS = (DAEMON, TYPEC_LOGGER)   # both are journal SYSLOG_IDENTIFIERs on SteamOS (#2879)
+NOT_CHARGING = ("stuck", "no-input", "cant-keep-up", "discharge", "draining")
+COLLECT_EVERY = 3600   # s: the automatic snapshot (collect_on_alert) runs at most this often
+
+
+def journal_window(idents, t0, t1, scrub, kernel=False, pattern=None):
+    """Journal lines from t0 to t1 (epoch s) as 'MM-DD HH:MM:SSZ tag: message', any boot, scrubbed. No hostname."""
+    args = ["journalctl", "--no-pager", "-q", "-o", "json", "--since", "@%d" % int(t0), "--until", "@%d" % math.ceil(t1)]
+    args += ["_TRANSPORT=kernel"] if kernel else [x for i in idents for x in ("-t", i)]
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return [f"(journal not readable: {e})"]
+    out = []
+    for raw in r.stdout.splitlines():
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            continue
+        msg = message_text(e.get("MESSAGE"))
+        if pattern and not pattern.search(msg):
+            continue
+        t = int(e.get("__REALTIME_TIMESTAMP", "0")) / 1e6
+        tag = "kernel" if kernel else (e.get("SYSLOG_IDENTIFIER") or "?")
+        out.append(time.strftime("%m-%d %H:%M:%S", time.gmtime(t)) + "Z " + scrub(f"{tag}: {msg}"))
+    if not out and r.returncode != 0:
+        return [f"(journalctl failed: {scrub(r.stderr.strip())[:300]})"]
+    return out or ["(nothing in this window)"]
+
+
+def pd_caps(snap):
+    """Every PD capability object in a snapshot, labelled: [(pd, side, name, kind, text)]. PPS = programmable_supply."""
+    objs = {}
+    for k, v in snap.items():
+        m = re.match(r"sys/class/usb_power_delivery/(pd\d+)/(source|sink)-capabilities/([^/]+)/([^/]+)$", k)
+        if m:
+            objs.setdefault(m.group(1, 2, 3), {})[m.group(4)] = v
+
+    def n(s):
+        x = _num(re.sub(r"[^\d.]", "", s or ""))
+        return x / 1000 if x is not None else None
+    out = []
+    for (pd, side, name), a in sorted(objs.items(), key=lambda x: (x[0][0], x[0][1], int(re.match(r"\d*", x[0][2]).group() or 0))):
+        kind = name.split(":", 1)[-1]
+        if "voltage" in a:
+            text = f"{n(a['voltage']):g} V"
+        elif "minimum_voltage" in a or "maximum_voltage" in a:
+            text = f"{n(a.get('minimum_voltage')) or 0:g}-{n(a.get('maximum_voltage')) or 0:g} V"
+        else:
+            text = "?"
+        if a.get("maximum_current"):
+            text += f", up to {n(a['maximum_current']):g} A"
+        if a.get("maximum_power"):
+            text += f", up to {n(a['maximum_power']):g} W"
+        if kind == "programmable_supply":
+            text += " (PPS)" + (", power limited" if a.get("pps_power_limited") == "1" else "")
+        out.append((pd, side, name, kind, text))
+    return out
+
+
+def last_not_charging(state_dir=None):
+    """Time of the last not-charging warning in charge-watch's own events, or None."""
+    try:
+        with open(os.path.join(state_dir or STATE_DIR, "events.jsonl")) as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return None
+    for raw in reversed(lines):
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            continue
+        if e.get("event") == "alert" and e.get("alert") in NOT_CHARGING:
+            return float(e.get("t") or 0) or None
+    return None
+
+
+def collect_bundle(root="/", minutes=5, around=None, out_dir=None, now=None, state_dir=None, why="on request"):
+    """Writes ~/charge-watch-logs-<UTC time>.tar.gz and returns its path. Window: the last `minutes` before now, or
+    `minutes` either side of `around` (epoch s; never past now)."""
+    scrub = scrubber()
+    now = now or time.time()
+    if around:
+        t0, t1 = around - minutes * 60, min(around + minutes * 60, now)
+    else:
+        t0, t1 = now - minutes * 60, now
+    ts = lambda t: time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(t)) + " UTC"   # noqa: E731
+    snap = collect(root, scrub)
+    f = facts(snap)
+    caps = pd_caps(snap)
+    info = os_info(root)
+    src = [c for c in caps if c[1] == "source"]
+    pps = [c for c in src if c[3] == "programmable_supply"]
+    files = {}
+    files["README.txt"] = "\n".join([
+        "charge-watch collect: raw charging logs for SteamOS issue #2879",
+        "https://github.com/ValveSoftware/SteamOS/issues/2879", "",
+        f"Window: {ts(t0)} to {ts(t1)} ({why}).", f"Made: {ts(now)}.", "",
+        "journal.txt   the charge daemon (deckard_charge_daemon) and USB-C/PD negotiation (typec-logger-wrapper.sh)",
+        "              lines in that window, in order",
+        "kernel.txt    kernel USB-C, PD and charger lines in that window",
+        "pd.txt        the PD capabilities the charger offers (PPS ranges included) and the agreed contract, now",
+        "sysfs.txt     power_supply, typec, usb_power_delivery, /run/deckardcharger and charger ADC values, now",
+        "system.txt    SteamOS version, build and kernel",
+        "events.txt    charge-watch's own warnings in that window", "",
+        "READ IT BEFORE YOU SHARE IT. Serial numbers, the hostname, user name, home folder, MAC and IP addresses are",
+        "removed. Nothing was sent anywhere. pd.txt and sysfs.txt are the state when this was made: plug the charger in",
+        "first if you want its capabilities in them.", ""])
+    files["journal.txt"] = "\n".join(journal_window(COLLECT_TAGS, t0, t1, scrub)) + "\n"
+    files["kernel.txt"] = "\n".join(journal_window((), t0, t1, scrub, kernel=True, pattern=KERNEL_LINES)) + "\n"
+    pd = [f"Now: {short(f)}", "",
+          f"Agreed contract: {f['contract_v']:g} V" if f["contract_v"] else "Agreed contract: none read "
+          "(/run/deckardcharger/typec_contract)",
+          f"Raw contract: {snap.get(REPORT_RUN + '/typec_contract', '(none)')}", "",
+          "PPS offered: " + ("yes, " + "; ".join(c[4] for c in pps) if pps else "no" if src else
+                             "unknown (no source capabilities read: is the charger plugged in?)"), "",
+          "Capabilities (pd, side, object: value):"]
+    pd += [f"  {p} {side} {name}: {text}" for p, side, name, _, text in caps] or ["  (none in sysfs)"]
+    files["pd.txt"] = "\n".join(pd) + "\n"
+    files["sysfs.txt"] = "\n".join(f"{k} = {v}" for k, v in sorted(snap.items())) + "\n"
+    files["system.txt"] = "\n".join([f"name: {info.get('name')}", f"version: {info.get('version')}",
+                                     f"build: {info.get('build')}", f"kernel: {info.get('kernel')}"]) + "\n"
+    ev = []
+    try:
+        with open(os.path.join(state_dir or STATE_DIR, "events.jsonl")) as fh:
+            for raw in fh:
+                try:
+                    if t0 - 60 <= float(json.loads(raw).get("t") or 0) <= t1 + 60:
+                        ev.append(scrub(raw.rstrip("\n")))
+                except (ValueError, AttributeError):
+                    pass
+    except OSError:
+        pass
+    files["events.txt"] = "\n".join(ev or ["(none)"]) + "\n"
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
+    name = f"charge-watch-logs-{stamp}"
+    out_dir = out_dir or os.path.expanduser("~")
+    path = os.path.join(out_dir, name + ".tar.gz")
+    tmp = path + ".part"
+    with tarfile.open(tmp, "w:gz") as tar:
+        for fn, body in files.items():
+            data = body.encode()
+            ti = tarfile.TarInfo(f"{name}/{fn}")
+            ti.size, ti.mtime, ti.mode = len(data), int(now), 0o644   # uid/gid 0, no user or group names
+            tar.addfile(ti, io.BytesIO(data))
+    os.replace(tmp, path)
+    return path
+
+
+def cmd_collect(a):
+    around, why = None, f"the last {a.minutes} min"
+    if a.last:
+        around = last_not_charging()
+        if not around:
+            print("charge-watch: no not-charging warning in " + os.path.join(STATE_DIR, "events.jsonl") +
+                  "; collecting the last %d min instead" % a.minutes, file=sys.stderr)
+        else:
+            why = f"{a.minutes} min either side of the last not-charging warning"
+    path = collect_bundle(root=a.root, minutes=a.minutes, around=around, out_dir=a.out, why=why)
+    print(path)
+    print("Read it first (tar -xzf it, or open it in a file manager). To share: attach it to SteamOS #2879, "
+          "https://github.com/ValveSoftware/SteamOS/issues/2879, or to your Valve support ticket.", file=sys.stderr)
+    return 0
+
+
+class AutoCollect:
+    """collect_on_alert (off by default): one archive when a not-charging warning fires, at most every COLLECT_EVERY s."""
+
+    def __init__(self, on, every=COLLECT_EVERY, clock=time.monotonic, bundle=None):
+        self.on, self.every, self.clock, self.last = bool(on), every, clock, None
+        self.bundle = bundle or (lambda: collect_bundle(why="automatic, when charge-watch warned"))
+
+    def step(self, k):
+        if not self.on or k not in NOT_CHARGING or (self.last is not None and self.clock() - self.last < self.every):
+            return None
+        self.last = self.clock()
+
+        def go():
+            try:
+                log_event({"t": time.time(), "event": "collected", "alert": k, "path": self.bundle()})
+            except Exception as e:  # noqa: BLE001 - never stop the watcher over a log archive
+                _warn(f"collect failed: {e}")
+        th = threading.Thread(target=go, daemon=True)
+        th.start()
+        return th
+
+
 # ---------- commands ----------
 
 SETTINGS = {"repeat": int, "repeat_low": int, "volume_floor": float, "beeps": int, "push_repeat": int,
@@ -1520,6 +1714,7 @@ def cmd_run(a):
     o = settings(a, cfg)
     rules, ann, guard = watchers(a, o)
     gate = PushGate(o["push_repeat"])
+    snapshot = AutoCollect(cfg.get("collect_on_alert") is True)
     use_daemon = not a.sysfs_only and journal_readable()
     print(f"charge-watch: watching via {'the charge daemon journal' if use_daemon else 'sysfs every %ds' % a.every}"
           f"; alerts: {o['alert']}; {describe_settings(o, cfg)}", flush=True)
@@ -1529,6 +1724,7 @@ def cmd_run(a):
     def fire(k, s):
         text = message(k, o)
         log_event({"t": time.time(), "event": "alert", "alert": k, "sample": s})
+        snapshot.step(k)
         th = None
         if push_services(cfg) and gate.allow(s["t"], k):
             th = threading.Thread(target=push, args=(k, text, cfg, s.get("soc")), daemon=True)
@@ -1643,8 +1839,17 @@ def main(argv=None):
     rep.add_argument("--charger", help="the charger and cable, e.g. 'Anker 65 W, Valve cable'")
     rep.add_argument("--out", help="folder for the report (default: your home folder)")
     rep.add_argument("--root", default="/", help=argparse.SUPPRESS)
+    co = sub.add_parser("collect", help="save the raw charging logs and state to one .tar.gz, for SteamOS #2879",
+                        description="Saves the deckard_charge_daemon and typec-logger-wrapper.sh journal lines, the "
+                                    "kernel's USB-C/charger lines, the PD capabilities (PPS included), the sysfs state "
+                                    "and the SteamOS version to one scrubbed .tar.gz. Nothing is sent anywhere.")
+    co.add_argument("--minutes", type=int, default=5, help="window length (default 5: the last 5 min)")
+    co.add_argument("--last", action="store_true", help="the window around charge-watch's last not-charging warning "
+                                                        "instead (that many minutes either side)")
+    co.add_argument("--out", help="folder for the archive (default: your home folder)")
+    co.add_argument("--root", default="/", help=argparse.SUPPRESS)
     a = p.parse_args(argv)
-    return {"run": cmd_run, "report": cmd_report, "status": cmd_status, "replay": cmd_replay, "test-alert": cmd_test_alert,
+    return {"run": cmd_run, "report": cmd_report, "collect": cmd_collect, "status": cmd_status, "replay": cmd_replay, "test-alert": cmd_test_alert,
             "test-shutdown": cmd_test_shutdown}[a.cmd](a)
 
 

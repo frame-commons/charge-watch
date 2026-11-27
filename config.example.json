@@ -4,6 +4,7 @@
   "beeps": 3,
   "repeat": 60,
   "voice": "auto",
+  "collect_on_alert": false,
   "push": {
     "ntfy": "",
     "pushover_user": "",
