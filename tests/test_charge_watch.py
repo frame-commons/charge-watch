@@ -393,8 +393,15 @@ class Rules(unittest.TestCase):
         os.rename(os.path.join(root, "sys/class/typec/port0-partner"), os.path.join(root, "gone"))   # unplugged:
         self.assertFalse(cw.plugged(cw.read_sysfs(os.path.join(root, "sys/class/power_supply"), run_dir=run)))
 
-    def test_hot_battery_is_not_a_fault(self):
-        self.assertEqual(self._sys(10, bat_status="Discharging", bat_cur=-0.4, bat_temp=44.0), [])
+    def test_hot_battery_paused_is_hot(self):
+        # The charger paused on a hot battery, the headset runs from the input: heat, said as heat.
+        self.assertEqual(self._sys(10, bat_status="Not charging", bat_cur=0.0, bat_temp=44.0), ["hot"])
+        self.assertEqual(self._sys(10, bat_status="Not charging", bat_cur=0.0, bat_temp=38.0), [])   # cool: a limit
+
+    def test_hot_battery_does_not_hide_a_failure(self):
+        # A hot battery used to silence every warning; a battery going down on a warm headset still counts.
+        self.assertEqual(self._sys(10, bat_status="Discharging", bat_cur=-0.4, bat_temp=44.0), ["discharge"])
+        self.assertEqual(self._sys(10, bat_status="Charging", bat_cur=0.5, bat_temp=44.0), [])       # warm, charging
 
     def test_full_or_at_limit_is_quiet(self):
         self.assertEqual(self._sys(10, soc=100, bat_cur=-0.0), [])
@@ -572,6 +579,163 @@ class RunLoop(unittest.TestCase):
 
 
 LOW_UNPLUGGED = dict(online=0, usb_v=0.0, neg_v=0.0, cur=0.0, fg_cur=-1.1, stat="Not charging")
+
+
+
+# Synthetic status blocks in the SteamOS-beta layout, which adds BAT TEMP and CHG TEMP lines. The numbers are made
+# up; the sequences follow the real-world logs shared on SteamOS #2879 (2026-11-28).
+HEAT_LINE = "Too warm for full charging managed with the fuel gauge prescription"
+EARLY = ("Write 1200000 to /sys/class/power_supply/pm8550b-charger/constant_charge_current failed on -1",
+         "QPH2 dropout #1: USB 3.70 V -0.01 A (contract 15.0 V 3.00 A); FG Cur 1.10 A; holding off QPH2 60 s",
+         "Exiting QPH2 - USB Voltage Drop")
+
+
+def beta_block(online=1, usb_v=14.8, cur=1.6, stat="Charging", fg_cur=1.0, soc=60, qph=2, pmic=35.0, fg=33.0,
+               hot=0, temps=True):
+    neg_v = 15.0 if online else 0.0
+    lines = ["---- Current State ----",
+             f"USB({online}) - V: {usb_v:4.1f}, Neg: {neg_v:4.1f};  Cur: {cur:5.2f}, Neg:  3.0;  Type: C PD [PD_PPS]",
+             f"CHG({online}) - V:  8.2, Flt:  8.8;  Cur: {fg_cur:5.2f}, Lim:  1.2;  Stat: {stat}",
+             f"FG INT - V: 8.200;            Cur: {fg_cur:5.2f};             SOC: {soc:3d} %",
+             f"QPH({qph}) - Sel: {qph}; Load: 0xE",
+             "CHG HW - 0x07 Enabled; OC: 0, OV: 0, ST: 0"]
+    if temps:
+        lines += [f"BAT TEMP - PMIC: {pmic:5.1f} C;  FG: {fg:5.1f} C",
+                  f"CHG TEMP - 0x0101 OK: 1/1, CHG: 0/0, SMB: 0/0, WLS: 0/0, USB: 0/0, Cold: 0/0, Hot: {hot}/0, WarmCool: 0"]
+    return lines + ["BCL(1): l0=3600 l1=3600 [00000000 00000000 00000000]"]
+
+
+def replay_beta(steps, **kw):
+    """steps: a list of dicts for beta_block(), or ('line', text) for a lone daemon line, one every 20 s."""
+    t0, out = 1_800_000_000.0, []
+    for i, st in enumerate(steps):
+        t = t0 + 20 * i
+        lines = [st[1]] if isinstance(st, tuple) else beta_block(**st)
+        out += [json.dumps({"t": t + j * 0.001, "line": "deckard_charge_daemon[1]: " + l}) for j, l in enumerate(lines)]
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        f.write("\n".join(out) + "\n")
+    args = ["replay", f.name, "--json"] + sum(([f"--{k}", str(v)] for k, v in kw.items()), [])
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        cw.main(args)
+    os.unlink(f.name)
+    return json.loads(buf.getvalue())
+
+
+def at(r, i):
+    """Alerts at or after step i."""
+    return [a for a in r["alerts"] if a["t"] >= 1_800_000_000.0 + 20 * i]
+
+
+class Heat(unittest.TestCase):
+    """Card 2: heat is said as heat, not as the QPH2 bug, and only where it is the cause. Card 3: the beta's lines."""
+
+    def test_temperature_lines_parse(self):
+        s = list(cw.samples_from_lines([(1.0, "deckard_charge_daemon[1]: " + l) for l in beta_block(pmic=41.5, fg=39.2, hot=1)]))
+        self.assertEqual(len(s), 1); s = s[0]
+        self.assertAlmostEqual(s["pmic_temp"], 41.5); self.assertAlmostEqual(s["fg_temp"], 39.2)
+        self.assertTrue(s["chg_hot"]); self.assertAlmostEqual(cw.battery_temp(s), 41.5)
+        s = list(cw.samples_from_lines([(1.0, "deckard_charge_daemon[1]: " + l) for l in beta_block()]))[0]
+        self.assertFalse(s.get("chg_hot")); self.assertFalse(s.get("heat")); self.assertFalse(s.get("early"))
+
+    def test_heat_string_matches_loosely(self):
+        for line in (HEAT_LINE, HEAT_LINE.lower(), "Too hot for full charging managed with the fuel gauge prescription",
+                     "too warm for full charging, managed by fuel gauge prescription", "Battery too warm: charge reduced",
+                     "JEITA warm: reduced charge current", "Battery over-temp, charging paused"):
+            self.assertTrue(cw.EVENTS["heat"].search(line), line)
+        for line in ("BAT TEMP - PMIC:  25.4 C;  FG:  24.2 C", beta_block()[-2], "QPH(2) - Sel: 2; Load: 0xE",
+                     "Exiting QPH2 - USB Voltage Drop", "aicl_complete 0"):
+            self.assertFalse(cw.EVENTS["heat"].search(line) and not cw.STATUS_LINE.search(line), line)
+
+    def test_early_sign_strings(self):
+        for line in EARLY:
+            self.assertTrue(cw.EVENTS["early"].search(line), line)
+        self.assertFalse(cw.EVENTS["early"].search("Open /sys/kernel/debug/dri/0/bcl_throttle_accum failed on -1"))
+
+    def test_heat_line_alone_with_power_coming_in_is_hot(self):
+        # The heat line, no temperature readings (a daemon without BAT TEMP), the charger paused, input flowing.
+        paused = dict(cur=0.6, stat="Not charging", fg_cur=0.0, qph=1, temps=False)
+        r = replay_beta([("line", HEAT_LINE)] + [paused] * 6)
+        self.assertEqual(kinds(r), ["hot"])
+        self.assertIn(cw.HOT_DETAIL, r["alerts"][0]["notes"])
+        self.assertEqual([e["event"] for e in r["events"]], ["heat-line"])
+
+    def test_hot_reading_with_power_coming_in_is_hot(self):
+        r = replay_beta([dict(cur=0.6, stat="Not charging", fg_cur=0.0, qph=1, pmic=46.0, fg=44.0)] * 6)
+        self.assertEqual(kinds(r), ["hot"])
+        self.assertIn("not the charger bug", cw.MESSAGES["hot"]); self.assertIn("too hot", cw.MESSAGES["hot"])
+
+    def test_chip_hot_flag_counts(self):
+        self.assertEqual(kinds(replay_beta([dict(cur=0.6, stat="Not charging", fg_cur=0.0, qph=1, pmic=39.0, hot=1)] * 6)),
+                         ["hot"])
+
+    def test_heat_line_at_a_cool_daemon_start_is_quiet(self):
+        # The beta says the heat line at every daemon start; with cool readings it is not a cause.
+        self.assertEqual(kinds(replay_beta([("line", HEAT_LINE)] + [dict(pmic=36.0, fg=34.0)] * 20)), [])
+        paused = dict(cur=0.4, stat="Not charging", fg_cur=0.0, qph=1, pmic=37.0, fg=35.0)    # a charge limit
+        self.assertEqual(kinds(replay_beta([("line", HEAT_LINE)] + [paused] * 10)), [])
+
+    def test_hot_with_no_input_is_the_input_failing(self):
+        # One reading of a #2879 log: heat stopped it. The input fell to 0 A while cool; the heat came after, from the
+        # game running on the battery. Heat does not cut the input: 'stuck', with a written note that it is hot too.
+        steps = [("line", HEAT_LINE)] + [dict(pmic=36.0, fg=34.0)] * 10
+        steps += [dict(cur=-0.02, stat="Not charging", fg_cur=-2.6, soc=60 - i, pmic=36.5 + 1.5 * i, fg=34.0 + 1.2 * i)
+                  for i in range(10)]
+        r = replay_beta(steps)
+        k = kinds(r)
+        self.assertNotIn("hot", k); self.assertEqual(k[0], "stuck")
+        self.assertGreaterEqual(r["alerts"][0]["t"], 1_800_000_000.0 + 20 * 11)
+        late = [a for a in r["alerts"] if a["alert"] == "stuck" and cw.battery_temp(a["sample"]) >= 42]
+        self.assertTrue(late)
+        self.assertTrue(any("The battery is hot too" in n for n in late[-1].get("notes", [])))
+        self.assertFalse(any("hot too" in n for n in r["alerts"][0].get("notes", [])))      # still cool at the first
+
+    def test_heat_line_before_a_voltage_drop(self):
+        # One #2879 boot in shape: the heat line at start, charging, then the input
+        # collapses (a failed write, a QPH2 dropout, 'USB Voltage Drop'), ~30 s with USB offline, charging again
+        # for minutes, then the input stays at 0 A. The early signs are kept and named; it is 'stuck', not 'hot'.
+        steps = [("line", HEAT_LINE)] + [dict(pmic=35.0)] * 5
+        steps += [("line", l) for l in EARLY]
+        steps += [dict(online=0, usb_v=1.5, cur=-0.02, stat="Discharging", fg_cur=-1.5, qph=1)] * 2
+        steps += [dict(pmic=36.0)] * 12                                                          # 4 min charging
+        stop = len(steps)
+        steps += [dict(cur=-0.02, stat="Not charging", fg_cur=-2.5, soc=58, pmic=37.0)] * 6
+        r = replay_beta(steps)
+        self.assertEqual([e["event"] for e in r["events"]], ["heat-line"] + ["early-sign"] * 3)
+        self.assertEqual(r["alerts"][0]["t"] >= 1_800_000_000.0 + 20 * stop, True)         # nothing while it charged
+        k = kinds(r)
+        self.assertIn("stuck", k); self.assertNotIn("hot", k)
+        notes = next(a for a in r["alerts"] if a["alert"] == "stuck")["notes"]
+        self.assertTrue(any(n.startswith("Early sign at") and "Write 1200000" in n for n in notes), notes)
+
+    def test_early_signs_end_with_a_long_unplug(self):
+        steps = [dict()] * 3 + [("line", l) for l in EARLY] + [dict(online=0, usb_v=0.0, cur=0.0, qph=1)] * 4
+        steps += [dict()] * 3 + [dict(cur=-0.02, stat="Not charging", fg_cur=-2.0)] * 6
+        notes = next(a for a in replay_beta(steps)["alerts"] if a["alert"] == "stuck").get("notes", [])
+        self.assertFalse(any(n.startswith("Early sign") for n in notes))       # 80 s unplugged: a new plug-in
+
+    def test_short_replugs_keep_the_hold(self):
+        # Another boot of that log in shape: reseats every ~40 s into chargers that never charge; the 60 s hold used to
+        # restart at each one, so nothing was ever said.
+        stuck = dict(cur=0.0, stat="Not charging", fg_cur=-2.0)
+        off = dict(online=0, usb_v=0.0, cur=0.0, stat="Discharging", fg_cur=-2.0, qph=1)
+        r = replay_beta([stuck, stuck, off, stuck, stuck, off, stuck, stuck, off, stuck, stuck])
+        self.assertIn("stuck", kinds(r))
+        long_off = [stuck, stuck] + [off] * 4 + [stuck, stuck] + [off] * 4 + [stuck, stuck]   # 80 s away: start over
+        self.assertNotIn("stuck", kinds(replay_beta(long_off)))
+
+    def test_charging_status_while_unplugged_is_not_ok(self):
+        # The chip can say 'Stat: Charging' while USB reads offline (#2879): no false 'Charging again'.
+        stuck = dict(cur=0.0, stat="Not charging", fg_cur=-2.0)
+        ghost = dict(online=0, usb_v=0.0, cur=0.0, stat="Charging", fg_cur=-2.0, qph=1)
+        k = kinds(replay_beta([stuck] * 5 + [ghost] * 2 + [stuck] * 2))
+        self.assertIn("stuck", k); self.assertNotIn("ok", k)
+
+    def test_shutdown_still_fires_on_a_warm_stuck_headset(self):
+        stuck = dict(cur=0.0, stat="Not charging", fg_cur=-3.0, soc=8, pmic=47.0, fg=45.0)
+        k = kinds(replay_beta([stuck] * 12, **{"shutdown-at": 10, "countdown": 60}))
+        self.assertEqual(k[0], "stuck"); self.assertIn("shutdown-warn", k); self.assertEqual(k[-1], "poweroff")
+        self.assertNotIn("hot", k)
 
 
 class Shutdown(unittest.TestCase):
@@ -1089,6 +1253,20 @@ class Report(unittest.TestCase):
             f.write("Not charging\n")
         text, _ = self.run_report(None, guided=False)
         self.assertEqual(self.pattern(text), "charging")
+
+    def _hot(self, bat_ua, status="Not charging", temp_dc=450):
+        fx.headset(self.root, bat_ua=bat_ua)
+        bat = os.path.join(self.root, "sys/class/power_supply/max1720x_bat_0-00")
+        for name, v in (("status", status), ("temp", temp_dc)):
+            with open(os.path.join(bat, name), "w") as f:
+                f.write(f"{v}\n")
+        return self.pattern(self.run_report(None, guided=False)[0])
+
+    def test_hot_battery_paused_is_battery_hot(self):
+        self.assertEqual(self._hot(0), "battery-hot")
+        self.assertIn("not the QPH2 bug", cw.FINDINGS["battery-hot"][1])
+        self.assertNotEqual(self._hot(-600_000, "Discharging"), "battery-hot")     # going down: not just heat
+        self.assertNotEqual(self._hot(0, temp_dc=350), "battery-hot")               # cool: not heat
 
     def test_quick_unplugged(self):
         fx.headset(self.root, online=0, partner=False, contract_v=None, bat_ua=-400_000)

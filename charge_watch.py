@@ -75,7 +75,24 @@ PATTERNS = {
     "usb": re.compile(r"USB\((\d+)\) - V:\s*" + NUM + r",\s*Neg:\s*" + NUM + r";\s*Cur:\s*" + NUM + r",\s*Neg:\s*" + NUM),
     "fg": re.compile(r"FG INT - V:\s*" + NUM + r";\s*Cur:\s*" + NUM + r";\s*SOC:\s*(\d+)\s*%"),
     "chg": re.compile(r"CHG\((\d+)\) - V:\s*" + NUM + r".*?Cur:\s*" + NUM + r".*?Stat:\s*([A-Za-z][A-Za-z ]*?)\s*$"),
+    # Temperature lines, new in the SteamOS beta of 2026-11-23 (#2879): 'BAT TEMP - PMIC:  38.0 C;  FG:  36.0 C'
+    # and 'CHG TEMP - 0x0101 OK: 1/1, ... Cold: 0/0, Hot: 0/0, WarmCool: 0'. Matched loosely: the strings are new.
+    "temp": re.compile(r"\bTEMP\b.*?\bPMIC:?\s*" + NUM + r"(?:\s*C\b)?(?:.*?\bFG:?\s*" + NUM + r")?", re.I),
+    "chg_temp": re.compile(r"\bTEMP\b.*?\bHot:\s*(\d+)(?:\s*/\s*(\d+))?", re.I),
 }
+# One-off lines, kept by the block they fall in (or alone, as a partial block); none of them is a reading, so a
+# second one does not start a new block.
+EVENTS = {
+    # The daemon saying heat limits charging: 'Too warm for full charging managed with the fuel gauge prescription'
+    # (a tester's five boots on the 2026-11-23 beta, #2879: at every daemon start). Loose: the beta's strings are new.
+    "heat": re.compile(r"\btoo (?:warm|hot)\b|\bover[- ]?temp|\bJEITA\b|\b(?:thermal|temperature)\b.*?\b(?:limit|stop|paus|"
+                       r"suspend|throttl|reduc)|\b(?:warm|hot)\b.*?\bcharg", re.I),
+    # Early signs of the input collapsing (one #2879 log, minutes before its input fell to 0 A): a failed write of
+    # the charge current, then 'QPH2 dropout #1: USB 3.7 V 0.0 A (contract 15.0 V 3.00 A) ...' and
+    # 'Exiting QPH2 - USB Voltage Drop'.
+    "early": re.compile(r"\bWrite\b.*?\bto\s+/sys/\S*power_supply\S*\s+failed|\bdropout\b|\bvoltage drop\b", re.I),
+}
+STATUS_LINE = re.compile(r"\bPMIC:|\bHot:\s*\d|---- Current State|^\s*(?:USB|CHG|QPH)\(\d+\)|^\s*FG INT")
 HEADER = "---- Current State ----"
 BLOCK_GAP = 3.0   # s: lines of one block are logged together; a longer gap starts a new block
 
@@ -112,11 +129,15 @@ class BlockParser:
             m = pat.search(line)
             if m:
                 got[key] = m
+        if not STATUS_LINE.search(line):      # a status reading is never a heat or early-sign line
+            for key, pat in EVENTS.items():
+                if pat.search(line):
+                    got[key] = line.strip()
         if not got:
             return out
-        # A repeated reading starts a new block; a second entry/exit line does not ('AICL ICL at max - Entering QPH2'
-        # then 'QPH2 Entered' is one entry, #2879).
-        if self.cur is not None and (set(got) & self.seen) - {"entered", "exited"}:
+        # A repeated reading starts a new block; a second entry/exit or event line does not ('AICL ICL at max -
+        # Entering QPH2' then 'QPH2 Entered' is one entry, #2879).
+        if self.cur is not None and (set(got) & self.seen) - {"entered", "exited"} - set(EVENTS):
             out = self.flush() or out
         if self.cur is None:
             self._start(t)
@@ -136,6 +157,17 @@ class BlockParser:
             c["fg_cur"], c["soc"] = float(got["fg"].group(2)), int(got["fg"].group(3))
         if "chg" in got:
             c["chg_cur"], c["chg_stat"] = float(got["chg"].group(3)), got["chg"].group(4)
+        if "temp" in got:
+            m = got["temp"]
+            c["pmic_temp"] = float(m.group(1))
+            if m.group(2) is not None:
+                c["fg_temp"] = float(m.group(2))
+        if "chg_temp" in got:
+            m = got["chg_temp"]
+            c["chg_hot"] = int(m.group(1) != "0" or (m.group(2) or "0") != "0")
+        for key in EVENTS:
+            if key in got:
+                c.setdefault(key, []).append(got[key])
         return out
 
     def flush(self):
@@ -285,7 +317,7 @@ def merge_sysfs(s, sysfs):
 # ---------- rules ----------
 
 DEFAULTS = {"drop": 2, "window": 600, "hold": 60, "drain_hold": 90, "slow_hold": 120, "repeat": 60,
-            "repeat_low": 30, "low": 15, "hot": 42.0, "full": 95,
+            "repeat_low": 30, "low": 15, "hot": 42.0, "full": 95, "replug": 45, "heat_window": 600,
             "volume_floor": 0.8, "beeps": 3, "push_repeat": 600,
             "shutdown_at": None, "shutdown_hold": 60, "countdown": 60, "voice": "auto"}
 
@@ -298,6 +330,8 @@ MESSAGES = {
     "discharge": "Power warning. Plugged in, but the battery is discharging. Reseat the cable, or try another charger or cable.",
     "draining": "Power warning. The headset is plugged in but the battery is going down. "
                 "Reseat the cable, or try another charger or cable.",
+    "hot": "Charging paused: the battery is too hot. Let the headset cool. Take it off your face, and out of the sun. "
+           "This is heat, not the charger bug.",
     "slow": "Slow charger. Only five volts. The headset may not keep up while in use.",
     "ok": "Charging again.",
     "shutdown-warn": "Battery low and not charging. Shutting down in {countdown} seconds. "
@@ -309,12 +343,12 @@ MESSAGES = {
                 "Charge it on a different charger, and check the battery goes up.",
 }
 TITLES = {"stuck": "charger stuck, not charging", "no-input": "plugged in, no power coming in",
-          "cant-keep-up": "charger can't keep up", "discharge": "discharging while plugged in",
+          "cant-keep-up": "charger can't keep up", "hot": "charging limited by battery temperature", "discharge": "discharging while plugged in",
           "draining": "battery dropping while plugged in", "slow": "slow 5 V charger", "ok": "charging again",
           "shutdown-warn": "low battery, shutting down soon", "shutdown-cancel": "shutdown cancelled",
           "poweroff": "shut down, battery low: unplug it", "poweroff-failed": "could not shut down, do it by hand",
           "test": "test alert"}
-SEVERE = ("stuck", "no-input", "cant-keep-up", "discharge", "draining")  # most specific first
+SEVERE = ("stuck", "no-input", "hot", "cant-keep-up", "discharge", "draining")  # most specific first
 URGENT = SEVERE + ("shutdown-warn", "poweroff", "poweroff-failed")
 
 
@@ -344,6 +378,19 @@ def not_charging_for_sure(s):
     return s.get("fg_cur") is not None or s.get("bat_cur") is not None or s.get("bat_status") is not None
 
 
+def battery_temp(s):
+    """The hottest battery reading this sample has: sysfs (the fuel gauge's temp), the daemon's FG and PMIC
+    readings. None when it carries none."""
+    got = [s.get(k) for k in ("bat_temp", "fg_temp", "pmic_temp") if s.get(k) is not None]
+    return max(got) if got else None
+
+
+HOT_NOTE = ("The battery is hot too{temp}. Heat can pause charging, but it does not cut the power "
+            "coming in, so heat alone does not explain this. Let it cool anyway: off your face, out of the sun.")
+HOT_DETAIL = ("Power is still coming in, but the battery's temperature limit is holding charging back. It is not the "
+              "QPH2 bug of SteamOS #2879 and not a fault: charging resumes once the battery cools.")
+
+
 def charging_now(s):
     cur = battery_current(s)
     if cur is not None:
@@ -358,6 +405,44 @@ class Rules:
         self.o = {**DEFAULTS, **{k: v for k, v in kw.items() if v is not None}}
         self.hist, self.since, self.active = [], {}, []
         self.qph2_dropped = False   # this plug-in, input fell to ~0 A on entering QPH2 and has not come back
+        self.unplug_t = None        # when the current unplugged stretch began
+        self.heat_t = None          # the last time the daemon said heat limits charging
+        self.early = []             # this plug-in's early signs of the input collapsing: [(t, line)]
+        self.heat = False           # this sample counts as hot: a reading at `hot` or over, the Hot flag, a heat line
+        self.temp = None            # this sample's hottest battery reading
+        self._events = []           # early-sign and heat lines not yet taken by take_events()
+
+    def _reset(self):
+        self.hist, self.since, self.active = [], {}, []
+        self.qph2_dropped, self.early = False, []
+
+    def take_events(self):
+        """Early-sign and heat lines seen since the last call, as event dicts for events.jsonl."""
+        out, self._events = self._events, []
+        return out
+
+    def _note_events(self, s):
+        t = s["t"]
+        for line in s.get("heat") or []:
+            self.heat_t = t
+            self._events.append({"t": t, "event": "heat-line", "line": line})
+        for line in s.get("early") or []:
+            self.early.append((t, line))
+            self._events.append({"t": t, "event": "early-sign", "line": line})
+
+    def notes(self, kind, s=None):
+        """Written notes (never spoken) for a severe warning: the battery is hot too, and the early signs."""
+        out = []
+        if kind in SEVERE and kind != "hot" and self.heat:
+            out.append(HOT_NOTE.format(temp=f" ({self.temp:.0f} °C)" if self.temp is not None else ""))
+        if kind == "hot":
+            out.append(HOT_DETAIL)
+        if kind in ("stuck", "no-input") and self.early:
+            t0 = self.early[0][0]
+            seen = "; ".join(dict.fromkeys(l for _, l in self.early[:3]))
+            out.append(f"Early sign at {time.strftime('%H:%M:%S', time.localtime(t0))}, before charging stopped: "
+                       f"the charge daemon logged \"{seen}\": the charger's input collapsing, as in SteamOS #2879.")
+        return out
 
     def _held(self, name, cond, t, hold):
         if not cond:
@@ -367,18 +452,34 @@ class Rules:
         return t - self.since[name] >= hold
 
     def step(self, s):
+        self._note_events(s)
         p = plugged(s)
         if p is None:           # a partial block says nothing about the charger: keep the state as it is
             return self.active
         t, soc = s["t"], s.get("soc")
+        if self.unplug_t is not None and t - self.unplug_t > self.o["replug"]:
+            self._reset()       # unplugged longer than a replug: restart everything
         if not p:
-            self.hist, self.since, self.active = [], {}, []  # an unplug restarts everything
-            self.qph2_dropped = False
+            # A short drop (a reseat, a charger swap, the ~30 s USB blackout after a QPH2 dropout) keeps the timers:
+            # a replug into another charger that does not charge either should not wait its whole hold again
+            # (one boot in a #2879 log: three replugs in 90 s, never 60 s in one piece).
+            if self.unplug_t is None:
+                self.unplug_t = t
+            self.active = []
             return []
+        self.unplug_t = None
         if soc is not None:
             self.hist.append((t, soc))
         self.hist = [h for h in self.hist if h[0] >= t - self.o["window"]]
-        guard = (soc is None or soc < self.o["full"]) and (s.get("bat_temp") or 0) < self.o["hot"]
+        # No temperature guard: a hot battery used to silence every warning, so a real input failure on a warm
+        # headset (four boots in one #2879 log ran at 41-53 °C) went unsaid. Heat is now a cause of its own ('hot').
+        guard = soc is None or soc < self.o["full"]
+        temp = battery_temp(s)
+        # The daemon's heat line counts only where no temperature is read: the beta that logs it logs the readings
+        # too, and it says it at every daemon start, at 34-42 °C in one #2879 log.
+        heat = (temp is not None and temp >= self.o["hot"]) or bool(s.get("chg_hot")) or \
+            (temp is None and self.heat_t is not None and t - self.heat_t <= self.o["heat_window"])
+        self.heat, self.temp = heat, temp
         detail, usb_cur, active = s.get("detail") or {}, s.get("usb_cur"), []
         low_in_ok = topping_off(detail)     # low input current is expected then; the gauge rules below still count
         in_qph2_at_0 = not low_in_ok and s.get("qph") == 2 and usb_cur is not None and usb_cur < 0.10
@@ -397,8 +498,16 @@ class Rules:
                               (not low_in_ok and (aicl_floor(s) or usb_cur is not None and usb_cur < 0.05)))
         if self._held("no-input", guard and noin, t, self.o["hold"]):
             active.append("no-input")
+        # Heat: the charger chip has paused charging (it does not say Charging, and no current goes into the battery)
+        # while power still comes in. A hot battery with the input at 0 A is the input failing, not heat: in
+        # one #2879 log the input fell to 0 A at about 37 °C and the heat came after.
         cur = battery_current(s)
         losing = cur <= -0.10 if cur is not None else s.get("bat_status") == "Discharging"
+        # A battery going down is not a pause either: a paused charger still runs the headset from the input.
+        paused = not charging_now(s) and not losing and \
+            (s.get("chg_stat") or s.get("bat_status")) not in ("Charging", "Full")
+        if self._held("hot", guard and heat and paused and not stuck and not noin and not low_in_ok, t, self.o["hold"]):
+            active.append("hot")
         if self._held("losing", guard and losing, t, self.o["drain_hold"]) and not active:
             active.append("cant-keep-up" if usb_cur is not None and usb_cur >= 0.30 else "discharge")
         dropped = bool(self.hist) and soc is not None and max(h[1] for h in self.hist) - soc >= self.o["drop"]
@@ -587,6 +696,7 @@ def find_player():
 SPOKEN = {
     "stuck": MESSAGES["stuck"], "no-input": MESSAGES["no-input"], "cant-keep-up": MESSAGES["cant-keep-up"],
     "discharge": MESSAGES["discharge"], "draining": MESSAGES["draining"], "slow": MESSAGES["slow"], "ok": MESSAGES["ok"],
+    "hot": MESSAGES["hot"],
     "shutdown-warn": "Battery low and not charging. Shutting down soon. "
                      "Plug into a charger that works to cancel.",
     "shutdown-cancel": MESSAGES["shutdown-cancel"], "poweroff": MESSAGES["poweroff"],
@@ -859,8 +969,8 @@ def load_saved(path):
                 out.append((int(e.get("__REALTIME_TIMESTAMP", "0")) / 1e6, message_text(e["MESSAGE"])))
             elif "line" in e:
                 out.append((float(e.get("t", i)), e["line"]))
-    keys = (HEADER, "QPH", "USB(", "FG INT", "CHG(")   # "QPH" keeps the QPH2 entry and exit lines too
-    return [x for x in out if any(k in x[1] for k in keys)]
+    keys = (HEADER, "QPH", "USB(", "FG INT", "CHG(", "TEMP")   # "QPH" keeps the QPH2 entry and exit lines too
+    return [x for x in out if any(k in x[1] for k in keys) or any(p.search(x[1]) for p in EVENTS.values())]
 
 
 class JournalFollower:
@@ -988,7 +1098,7 @@ def facts(snap):
     """What a snapshot says, in the few terms the diagnosis needs."""
     f = {"soc": None, "bat_status": None, "bat_cur": None, "charge_mah": None, "usb_online": False,
          "partner": False, "contract_v": None, "pdos": [], "detail": {}, "vbus_v": None,
-         "aicl_state": None, "chg_online": None}
+         "aicl_state": None, "chg_online": None, "bat_temp": None}
     ch = f"sys/class/power_supply/{CHARGER}/"
     f["aicl_state"] = (lambda n: int(n) if n is not None else None)(_num(snap.get(ch + "aicl_state")))
     if f["aicl_state"] is not None:
@@ -1003,6 +1113,7 @@ def facts(snap):
         f["bat_status"] = snap.get(g + "/status")
         f["bat_cur"] = _num(snap.get(g + "/current_now"), 1e6)
         f["charge_mah"] = _num(snap.get(g + "/charge_now"), 1e3)
+        f["bat_temp"] = _num(snap.get(g + "/temp"), 10)
     for k, v in snap.items():
         if not k.startswith("sys/class/power_supply/"):
             continue
@@ -1089,6 +1200,11 @@ FINDINGS = {
         "(charge-watch does not run or include it): "
         "https://github.com/ValveSoftware/SteamOS/issues/2879#issuecomment-7223902695 . Meanwhile try a wall "
         "charger and another cable."),
+    "battery-hot": (
+        "Charging is limited by battery temperature",
+        "Power is coming in, but the battery is hot and the charger has paused charging. That is the battery "
+        "protecting itself, not a fault and not the QPH2 bug of SteamOS #2879. Let the headset cool: take it off "
+        "your face, out of the sun, and give it a break from heavy games. Then run the report again."),
     "input-refused": (
         "The headset sees the charger but refuses its power",
         "The charger chip reports no usable input, without the QPH2 state. #2879 reports this with some power "
@@ -1138,6 +1254,9 @@ def diagnose(steps, user_plugged=None, sleep=None):
         return "not-detected"
     if any(f["detail"].get("Input OK") == 0 for f in replug):
         return "input-refused"
+    if (last.get("bat_temp") or 0) >= DEFAULTS["hot"] and last["bat_status"] in ("Not charging", "Discharging") \
+            and -0.10 < (last["bat_cur"] or 0) <= 0.05:
+        return "battery-hot"
     full = last["bat_status"] == "Full" or (last["soc"] or 0) >= 95 and last["bat_status"] == "Not charging"
     if (last["bat_cur"] or 0) > 0.05 or last["bat_status"] == "Charging" or full:
         if (last["contract_v"] or 0) <= 5.5 and any(v > 5.5 for v, _ in last["pdos"]):
@@ -1665,23 +1784,36 @@ def watchers(a, o):
 def cmd_replay(a):
     o = settings(a, {})
     rules, ann, guard = watchers(a, o)
-    alerts, n, last = [], 0, None
+    alerts, events, n, last = [], [], 0, None
     for s in samples_from_lines(load_saved(a.file)):
         n += 1; last = s
         act = rules.step(s)
+        events += rules.take_events()
         for k in ann.step(s["t"], act, plugged(s), charging_now(s), s.get("soc")) + guard.step(s):
-            alerts.append({"t": s["t"], "alert": k, "sample": s})
+            notes = alert_notes(k, s, rules)
+            alerts.append({"t": s["t"], "alert": k, "sample": s, **({"notes": notes} if notes else {})})
         if guard.done:
             break                # the headset would have powered off here
     if a.json:
-        print(json.dumps({"samples": n, "alerts": alerts, "last": last}))
+        print(json.dumps({"samples": n, "alerts": alerts, "events": events, "last": last}))
     else:
         print(f"{n} status blocks read" + (f", last: {describe(last)}" if last else ""))
+        for e in events:
+            if e["event"] == "early-sign":
+                print(f"  {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(e['t']))}  {'early sign':<12}  {e['line']}")
         for e in alerts:
             print(f"  {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(e['t']))}  {e['alert']:<12}  {describe(e['sample'])}")
+            for note in e.get("notes", []):
+                print(f"      {note}")
         if not alerts:
             print("  no alerts")
     return 0
+
+
+def alert_notes(kind, s, rules=None):
+    """Every written note for an alert: a named likely cause (LIKELY), then the rules' own notes."""
+    why = likely(s) if kind in SEVERE else None
+    return ([LIKELY[why]] if why else []) + (rules.notes(kind, s) if rules else [])
 
 
 def describe(s):
@@ -1701,6 +1833,9 @@ def describe(s):
         parts.append(f"battery {cur:+.2f} A")
     if s.get("bat_status") or s.get("chg_stat"):
         parts.append((s.get("bat_status") or s.get("chg_stat")).lower())
+    temp = battery_temp(s)
+    if temp is not None:
+        parts.append(f"battery {temp:.0f} °C")
     return ", ".join(parts)
 
 
@@ -1730,9 +1865,11 @@ def cmd_status(a):
         s = None
     s = merge_sysfs(s, sysfs) if s else sysfs
     p = plugged(s)
-    act = Rules(hold=0, drain_hold=0, slow_hold=0).step(s) if p else []
+    rules = Rules(hold=0, drain_hold=0, slow_hold=0)
+    act = rules.step(s) if p else []
     r = {"source": s.get("src"), "sample": s, "plugged": bool(p), "verdict": act or ["ok"],
          "messages": [MESSAGES[k] for k in act], "note": note,
+         "notes": [n for k in act for n in rules.notes(k, s)],
          "likely": (lambda w: {"id": w, "text": LIKELY[w]} if w else None)(likely(s) if set(act) & set(SEVERE) else None),
          "settings": {**{k: o[k] for k in SETTINGS}, "push": push_services(cfg), "speech": speech_path(o["voice"], _say(o))}}
     if a.json:
@@ -1744,6 +1881,8 @@ def cmd_status(a):
             print("  " + m)
         if r["likely"]:
             print("  " + r["likely"]["text"])
+        for n in r["notes"]:
+            print("  " + n)
         print("settings: " + describe_settings(o, cfg))
     return 1 if set(act) - {"slow"} else 0
 
@@ -1798,8 +1937,9 @@ def cmd_run(a):
     def fire(k, s):
         text = message(k, o)
         why = likely(s) if k in SEVERE else None
-        note = LIKELY[why] if why else None
-        log_event({"t": time.time(), "event": "alert", "alert": k, "sample": s, **({"likely": why} if why else {})})
+        note = " ".join(alert_notes(k, s, rules)) or None
+        log_event({"t": time.time(), "event": "alert", "alert": k, "sample": s, **({"likely": why} if why else {}),
+                   **({"note": note} if note else {})})
         snapshot.step(k)
         th = None
         if push_services(cfg) and gate.allow(s["t"], k):
@@ -1819,6 +1959,10 @@ def cmd_run(a):
             print(f"charge-watch: was asleep {nap['minutes']} min; battery {nap['soc_before']} -> {nap['soc_after']} %"
                   f"{' (on the charger)' if nap['plugged_before'] else ''}", flush=True)
         act = rules.step(s)
+        for ev in rules.take_events():
+            log_event(ev)
+            if ev["event"] == "early-sign":
+                print(f"charge-watch: early sign from the charge daemon: {ev['line']}", flush=True)
         for k in ann.step(s["t"], act, plugged(s), charging_now(s), s.get("soc")) + guard.step(s, time.monotonic()):
             th = fire(k, s)
             if k == "poweroff":

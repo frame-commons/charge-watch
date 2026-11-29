@@ -140,6 +140,7 @@ A warning is pushed when it starts, then at most every 10 minutes while it lasts
 | **stuck** | The charger chip is in QPH2 with no input: `Input OK: 0` with `IMP Trigger: 1` (or `QPH2: 1`) in `status_detailed`, or `QPH(2)` / `QPH2 Entered` / `Entering QPH2` / `Sel: 1->2` with under 0.10 A in the daemon log. Once input fell to ~0 A on entering QPH2, it stays **stuck** after `QPH2 Timeout, Exiting` while no input comes back (the AICL reruns that never finish), until current returns or you unplug. This is the #2879 bug. | Reseat the cable or switch chargers. #2879 also has a workaround (a drop-in that disables QPH2); read the thread first. Don't leave it on that charger, on or off. |
 | **no-input** | Plugged in, but under 0.05 A comes in, or the charger chip refuses the input (`Input OK: 0` without QPH2). #2879 reports this with some power banks, and on stuck units that show `QPH(1) - Sel: AICL`. | Try a wall charger, or another cable. |
 | ↳ *likely: input stuck at 50 mA* | Not a separate warning: a written note on **no-input** (status, notification, push, report), never spoken. Shown when `pm8550b-charger/aicl_state` reads `66560` while that charger's `online` reads `0` and a cable or bank is attached; that signature alone raises **no-input**. One tester's report on a power bank ([#2879](https://github.com/ValveSoftware/SteamOS/issues/2879#issuecomment-7223902695)), not confirmed on other units or on our own headset, so it is worded as a likely match. Where the attribute is missing or unreadable the check is skipped. | That comment has a possible workaround: it needs Developer Mode, sudo and an unsigned kernel module. charge-watch does not run or include it; read the thread first. Meanwhile try a wall charger and another cable. |
+| **hot** | Power is coming in, but the charger has paused charging because the battery is hot: a battery reading (sysfs, or the beta daemon's `BAT TEMP` PMIC/FG line) at 42 °C or over, the `Hot:` flag in its `CHG TEMP` line, or, where the daemon logs no readings, its `Too warm for full charging …` line (matched loosely) within the last 10 minutes. Not a fault and not the QPH2 bug. A hot battery with **no** input is not this: heat pauses charging, it does not cut the power coming in, so that stays **stuck** / **no-input** with a written note that the battery is hot too. | Let it cool: take it off your face and out of the sun, give it a break from heavy games. |
 | **cant-keep-up** | Current is coming in, but the battery gauge shows it losing charge anyway. | Use a stronger charger (PD, 9 V or more) or a better cable. |
 | **discharge** | The battery gauge shows it losing charge while plugged in, cause unknown. | Reseat, then switch chargers. |
 | **draining** | Backstop: the battery % itself fell 2 points within 10 minutes while plugged in. | Same. |
@@ -152,9 +153,20 @@ Tested on real #2879 logs (`tests/real_logs.py`), among them one headset on two 
 Severe warnings repeat every minute (every 30 s at 15 % or below) until fixed. You hear "Charging again" when a
 warning clears and the battery gauge shows it charging.
 
-**No warning fires** at 95 % or above, or while the battery is hot (it pauses charging above about 42 °C on
-purpose). A battery holding steady, at a charge limit for example, is not losing charge, so it stays quiet too.
-Every warning has to last 60–120 s first, so replugging doesn't set it off.
+**No warning fires** at 95 % or above. A battery holding steady, at a charge limit for example, is not losing
+charge, so it stays quiet too. (A hot battery used to silence every warning; it no longer does, since a real input
+failure on a warm headset went unsaid: heat now has its own warning, **hot**.)
+Every warning has to last 60–120 s first, so a single replug doesn't set it off. A short unplug (45 s or less: a
+reseat, a charger swap, the ~30 s USB blackout after a QPH2 dropout) keeps the timers running, so reseating into
+charger after charger that does not charge either still gets a warning.
+
+**Early signs.** The daemon lines that come before the input collapses (`Write … to /sys/…power_supply… failed`,
+`QPH2 dropout`, `Exiting QPH2 - USB Voltage Drop`) are logged as events and, when **stuck** or **no-input** follows in
+the same plug-in, named in a written note. They raise no warning on their own: in one #2879 log the headset charged
+normally for four minutes after them before its input fell to 0 A.
+
+Tested also on a sequence from real-world logs shared on SteamOS #2879 (a warm headset over five boots, reproduced on
+synthetic blocks in `tests/test_charge_watch.py`, class `Heat`): every boot warns **stuck**, none says **hot**.
 
 **It is blind while the headset sleeps or is off**, and so is the auto-shutdown. Charging is then handled by firmware, and nothing on the
 headset can watch it. #2879 has units that died in exactly those states. Don't leave a headset asleep on a charger

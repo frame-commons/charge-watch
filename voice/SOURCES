@@ -3,6 +3,7 @@
 e1e069e4d7deffc3dec3516c716d41dd881aec43e111446b882f007dd35878a1  cant-keep-up.wav  synthetic: Kokoro-82M (Apache-2.0), voice am_puck, speed 1, text 81de6057c0a9
 d3ec60ea70e06c71081035b22dca0109fb3d7a5a81a7ee4b8312bc8845685f96  discharge.wav  synthetic: Kokoro-82M (Apache-2.0), voice am_puck, speed 1, text 68805de86aa3
 d573b68e322cdd81255df8dab976475ab30c6bd0e109b43040f277e4f68b7727  draining.wav  synthetic: Kokoro-82M (Apache-2.0), voice am_puck, speed 1, text ad3617ac34e3
+748a529c3558e3884da2cf4e64796ef796f3035178f6a20191782dfb59fa6c63  hot.wav  synthetic: Kokoro-82M (Apache-2.0), voice am_puck, speed 1, text ed05ec0dd9f0
 e3822d29099e1c3b6cf9f64862005317f89219008889d12708fba7b4afe6d1dd  no-input.wav  synthetic: Kokoro-82M (Apache-2.0), voice am_puck, speed 1, text 7bb9098bd10c
 d7b3fd2fc7a62f828e15652ffbadd15f5f226858bd8d4fd6d7e5df02bd2a9e54  ok.wav  synthetic: Kokoro-82M (Apache-2.0), voice am_puck, speed 1, text 60699ae5ec77
 799bd6fcf9510f52e35449a7c9556776a27168529c07fb6c312c48d11e501450  poweroff.wav  synthetic: Kokoro-82M (Apache-2.0), voice am_puck, speed 1, text c96a397551bd
