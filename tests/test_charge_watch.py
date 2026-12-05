@@ -417,6 +417,77 @@ class Rules(unittest.TestCase):
         self.assertEqual(act, ["cant-keep-up"])
 
 
+class RegisterTraces2879(unittest.TestCase):
+    """Charger register traces posted on #2879 (2026-12-03): a working replacement unit charging normally in QPH2,
+    and the failing-unit markers from the workaround author's table. Typed by hand from the posted values; no
+    script from the thread is used. charge-watch reads no charger registers: it reads the charge daemon's log and
+    sysfs (status_detailed). Each case is therefore given as what charge-watch would see, with the register values
+    carried alongside as unread keys, so these tests also prove that none of them, 0x2769 (CFLY) above all, can
+    raise a warning on its own. Reading the registers as daemon/sysfs state is our mapping, not confirmed on a
+    headset: 0x26B2=08 as IMP Trigger 1, 0x2707 at 01 (ICL collapsed) as Input OK 0 with ~0 A in."""
+
+    HEALTHY_QPH2 = {"reg_2540": 0x27, "reg_26b2": 0x00, "reg_2707": 0x3c, "reg_2710": 0x80, "reg_2769": 0x05,
+                    "reg_2c06": 0x00}
+    FAILING_QPH2 = {"reg_2540": 0x27, "reg_26b2": 0x08, "reg_2707": 0x01, "reg_2710": 0xa0, "reg_2769": 0x05,
+                    "reg_2c06": 0x24}
+
+    def _run(self, samples, hold=60):
+        rules, seen = cw.Rules(hold=hold), []
+        for i, s in enumerate(samples):
+            seen.append(rules.step({"usb_online": 1, "usb_v": 15.0, "usb_neg_v": 15.0, "soc": 60, "t": 1000 + 20 * i, **s}))
+            self.assertTrue(cw.plugged({"usb_online": 1, "usb_v": 15.0, **s}))        # never vacuous: read as plugged in
+        return seen
+
+    def test_a_working_unit_in_qph2_is_healthy(self):
+        """(a) In QPH2 and charging: 2540=27, 26b2=00, 2707=3c, 2710=80, 2769=05 (the retracted CFLY sign), 2c06=00."""
+        daemon = {"src": "daemon", "qph": 2, "usb_cur": 1.5, "fg_cur": 0.8, "chg_stat": "Charging", **self.HEALTHY_QPH2}
+        sysfs = {"src": "sysfs", "bat_status": "Charging", "bat_cur": 0.8, "bat_temp": 30.0,
+                 "detail": {"Input OK": 1, "IMP Trigger": 0, "QPH2": 1}, **self.HEALTHY_QPH2}
+        for s in (daemon, sysfs):
+            self.assertEqual([a for a in self._run([s] * 30) if a], [], s["src"])
+        self.assertEqual(kinds(replay([dict(qph=2, cur=1.5, soc=60)] * 30)), [])        # through the journal path
+
+    def test_b_qph1_to_qph2_icl_dip_is_healthy(self):
+        """(b) The working unit's switch to QPH2: ICL dips and is back at 3c within ~8 ms. A 20 s poll can catch
+        it at most once, as one low reading; that must not warn."""
+        before = {"src": "daemon", "qph": 1, "usb_cur": 1.5, "fg_cur": 0.8, "chg_stat": "Charging"}
+        dip = {"src": "daemon", "qph": 2, "usb_cur": 0.0, "fg_cur": 0.8, "chg_stat": "Charging",
+               **self.HEALTHY_QPH2, "reg_2707": 0x01}
+        after = {"src": "daemon", "qph": 2, "usb_cur": 1.5, "fg_cur": 0.8, "chg_stat": "Charging", **self.HEALTHY_QPH2}
+        self.assertEqual([a for a in self._run([before] * 3 + [dip] + [after] * 20) if a], [])
+        dip_sys = {"src": "sysfs", "bat_status": "Charging", "bat_cur": 0.8, "bat_temp": 30.0,
+                   "detail": {"Input OK": 0, "IMP Trigger": 0, "QPH2": 1}}
+        ok_sys = {**dip_sys, "detail": {"Input OK": 1, "IMP Trigger": 0, "QPH2": 1}}
+        self.assertEqual([a for a in self._run([ok_sys] * 3 + [dip_sys] + [ok_sys] * 20) if a], [])
+        self.assertEqual(kinds(replay([OK] * 3 + [dict(qph=2, cur=0.0, soc=60)] + [dict(qph=2, cur=1.5, soc=60)] * 20)), [])
+
+    def test_c_failing_unit_is_the_qph2_fault(self):
+        """(c) The failing unit per the workaround author's table: 2c06=20 then 24, 2710=a0, 26b2=08, 2707 walking
+        down to 01 within ~140 ms of entering QPH2, and staying there."""
+        sysfs = {"src": "sysfs", "bat_status": "Discharging", "bat_cur": -0.5, "bat_temp": 30.0,
+                 "detail": {"Input OK": 0, "IMP Trigger": 1, "QPH2": 1}, **self.FAILING_QPH2}
+        first = {**sysfs, "reg_2c06": 0x20}
+        act = self._run([first] + [sysfs] * 5)[-1]
+        self.assertIn("stuck", act); self.assertNotIn("no-input", act)
+        no_qph2_field = {**sysfs, "detail": {"Input OK": 0, "IMP Trigger": 1}}       # drivers without a QPH2 line
+        self.assertIn("stuck", self._run([no_qph2_field] * 6)[-1])
+        daemon = {"src": "daemon", "qph": 2, "usb_cur": 0.0, "fg_cur": -0.5, "chg_stat": "Not charging",
+                  **self.FAILING_QPH2}
+        self.assertIn("stuck", self._run([daemon] * 6)[-1])
+        self.assertEqual(kinds(replay([OK] * 3 + [dict(qph=2, cur=0.0, fg_cur=-0.5, soc=60, stat="Not charging")] * 10))[0],
+                         "stuck")
+
+    def test_cfly_bit_alone_never_warns(self):
+        """0x2769=05 sits in both the healthy and the failing traces, so it cannot tell them apart: whatever the
+        other values, adding or removing it changes nothing."""
+        for case in (self.HEALTHY_QPH2, self.FAILING_QPH2):
+            healthy = {"src": "daemon", "qph": 2, "usb_cur": 1.5, "fg_cur": 0.8, "chg_stat": "Charging"}
+            with_bit = self._run([{**healthy, **case, "reg_26b2": 0, "reg_2707": 0x3c}] * 10)
+            without = self._run([healthy] * 10)
+            self.assertEqual(with_bit, without)
+            self.assertEqual([a for a in with_bit if a], [])
+
+
 class Sysfs(unittest.TestCase):
     def test_read_and_status(self):
         with tempfile.TemporaryDirectory() as d:
