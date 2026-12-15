@@ -9,7 +9,7 @@ body:
         Thanks. Your report helps everyone with a Frame that won't charge.
 
         1. On the headset, in a terminal: `./charge_watch.py report` (add `--sleep-test` for the sleep test). It asks a few questions and writes `charge-watch-report-….txt` in your home folder.
-        2. **Read the file.** It has charging values and charging-related log lines. Serial numbers, the hostname, the user name, and MAC and IP addresses are removed. Delete anything else you don't want public.
+        2. **Read the file.** It has charging values and charging-related log lines. Serial numbers, the hostname, your user name, home folders, MAC and IP addresses, Wi-Fi names and long ids are removed, each leaving a marker like `<mac>`. It cannot know every private word ([what it reads and removes](https://github.com/frame-commons/charge-watch/blob/main/docs/report-privacy.md)), so delete anything else you don't want public.
         3. Drag the file into the box below.
 
         Nothing is sent automatically, by this form or by charge-watch.

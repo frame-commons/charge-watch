@@ -50,11 +50,36 @@ The file has:
   USB-C/charger lines. The negotiation lines are only recorded, not used for the result yet: we have no logs from a
   failing unit to say what they look like then.
 
-It runs no AI and sends nothing anywhere. Serial numbers, the hostname, your user name, home folder, and MAC and IP
-addresses are removed. **Read the file before you share it.** To share it, open a
+It runs no AI and sends nothing anywhere. To share it, open a
 [charging report](https://github.com/frame-commons/charge-watch/issues/new?template=charging-report.yml) and drag
 the file in, or attach it to your Valve ticket. Each shared report adds a row to [REPORTS.md](REPORTS.md):
 its pattern, SteamOS build, charger, and sleep result, nothing else.
+
+**What the file gives away.** Before anything is written, these are removed, and a marker stands where each one
+was, so you can see that something was there:
+
+| Removed | Marker |
+|---|---|
+| Serial numbers (`serial: …`, `SerialNumber=…`, `S/N: …`) | `<serial>` |
+| The hostname, in any letter case, and the headset's display name | `<host>` |
+| Your user name; your full name as the system has it | `<user>`, `<name>` |
+| Your home folder; other accounts' home folders; the names of SD cards and drives | `~`, `/home/<user>`, `<volume>` |
+| MAC and Bluetooth addresses | `<mac>` |
+| IPv4 and IPv6 addresses | `<ip>` |
+| E-mail addresses, Wi-Fi names, UUIDs | `<email>`, `<ssid>`, `<uuid>` |
+| Any run of 12 or more hex digits (a machine id, an address written without colons) | `<id>` |
+
+System files whose name says they hold an identifier (`serial_number` and the like) are never read: the report
+shows the name with `<removed: an identifier, not read>`. Other devices' batteries (a controller, a keyboard) and
+kernel lines about them, Wi-Fi or Bluetooth are left out, and the report says how many. Your typed answer about the
+charger goes through the same scrub, and so does the row it becomes in REPORTS.md.
+
+It cannot know every private word. A name you type, or one that a charger or a program wrote into a log without
+any of the shapes above, stays. Times are in UTC, so the file shows when you tested, not where you are. **Read the
+file before you share it.** Everything the report reads, what stays on purpose and what the scrub cannot catch:
+[docs/report-privacy.md](docs/report-privacy.md). `tests/test_report_privacy.py` runs every log fixture, and a fake
+headset with an identifier planted in each place the report reads, through `report` and `collect`, and fails if
+one comes out.
 
 While the service runs, it also notes each time the headset was asleep and what the battery did meanwhile (in
 `events.jsonl`, which the report includes).
@@ -75,9 +100,9 @@ It prints the path of one `~/charge-watch-logs-<UTC time>.tar.gz` holding: `jour
 USB-C/PD negotiation log, interleaved in time order), `kernel.txt` (the kernel's USB-C and charger lines),
 `pd.txt` (every PD capability the charger offers, PPS ranges included, and the agreed contract), `sysfs.txt`
 (power_supply, typec, usb_power_delivery, `/run/deckardcharger`), `system.txt` (SteamOS version, build, kernel) and
-`events.txt` (charge-watch's own warnings in the window). It is scrubbed like a report (serial numbers, hostname,
-user name, home folder, MAC and IP addresses removed) and sends nothing. Read it, then attach it to #2879 or your
-Valve ticket, with your charger's make and model. `pd.txt` and `sysfs.txt` are the state when you run it, so keep
+`events.txt` (charge-watch's own warnings in the window). It is scrubbed exactly like a report
+([what that removes](#find-out-what-your-headset-is-doing-charge-watch-report)) and sends nothing. Read it, then
+attach it to #2879 or your Valve ticket, with your charger's make and model. `pd.txt` and `sysfs.txt` are the state when you run it, so keep
 the charger plugged in until then.
 
 To have one made automatically when a not-charging warning fires (at most once an hour), set
@@ -265,8 +290,8 @@ Ours is away for repair, so this needs people with a headset. Any of these help;
 
    Include the lines from a minute before to a minute after the warning, or around the `Entering QPH2` /
    `QPH2 Entered` line. The `deckard_charge_daemon` lines alone miss most of it: `typec-logger-wrapper.sh` logs the
-   USB-C power negotiation (thanks to brandond on #2879). The by-hand output carries your hostname on every line;
-   swap it out before posting.
+   USB-C power negotiation (thanks to brandond on #2879). Both `journalctl` commands in this step print your
+   hostname on every line, and nothing scrubs what you copy by hand; swap it out before posting.
 6. **If your unit won't charge, whatever the cause:** run `charge-watch report --sleep-test` and share the file as a
    [charging report](https://github.com/frame-commons/charge-watch/issues/new?template=charging-report.yml). Each
    one makes the patterns table better for the next person.

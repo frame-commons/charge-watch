@@ -1011,8 +1011,19 @@ REPORT_CLASSES = ("sys/class/power_supply", "sys/class/typec", "sys/class/usb_po
 REPORT_RUN = "run/deckardcharger"
 REPORT_IIO = "sys/bus/iio/devices"
 IIO_NAMES = re.compile(r"pm8550|charg|smb|usb|vbus|adc|bat|fg|max1720", re.I)
-SKIP_NAME = re.compile(r"serial|uevent|^modalias$|^(power|subsystem|device|driver|of_node|firmware_node|hwmon\d*|wakeup\d+)$", re.I)
+SKIP_NAME = re.compile(r"uevent|^modalias$|^(power|subsystem|device|driver|of_node|firmware_node|hwmon\d*|wakeup\d+)$", re.I)
+# A file whose name says it holds an identifier is never read: the report shows the name with REMOVED as its value.
+ID_NAME = re.compile(r"serial|uuid|guid|unique|barcode|imei|(?:^|[_-])(?:sn|uid|mac|addr|address|bd_?addr)(?:$|[_-])", re.I)
+REMOVED = "<removed: an identifier, not read>"
 KERNEL_LINES = re.compile(r"tcpm|typec|ucsi|pdphy|usb.?pd|\bpd\b|vbus|charger|pm8550|pmic|battery|power.?supply|qph", re.I)
+# Not the headset's charging: another device (a controller, keyboard, mouse) or a radio. Such a device's battery is
+# named after its serial number or Bluetooth address, and its kernel lines can carry its name or a network's.
+# A kernel line or a power supply that matches is left out, and the report says how many were.
+OTHER_DEVICE = re.compile(r"\bhid\b|\bhid[-_]|hidpp|hidraw|\binput:|bluetooth|\bhci\d|wlan|wi-?fi|ssid|80211|"
+                          r"steam-controller|controller\S*batt|batt\S*controller|dualsense|dualshock|joycon|wiimote|"
+                          r"wacom|xpad|keyboard|mouse|gamepad", re.I)
+OTHERS_KEY = "sys/class/power_supply/(other devices)"
+MARKERS = "<mac> <ip> <serial> <host> <user> <name> <uuid> <id> <email> <ssid> <volume>"
 
 
 def _read_capped(path, cap=4096):
@@ -1023,39 +1034,85 @@ def _read_capped(path, cap=4096):
         return None
 
 
-def scrubber():
-    """A function that removes what could identify the person or their network from a line of text."""
-    host = socket.gethostname() if hasattr(socket, "gethostname") else ""
+_HEX = r"[0-9a-f]"
+_SCRUB = [
+    # (pattern, replacement), in this order. Each leaves a marker, so a reader sees that something was there.
+    (re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}(?![\w-])"), "<email>"),
+    (re.compile(r"\b(b?ssid\s*[:=]?\s*)(\"[^\"]*\"|'[^']*'|\S+)", re.I), r"\1<ssid>"),
+    (re.compile(r"/run/media/[^/\s]+(?:/[^/\s]+)?"), "/run/media/<user>/<volume>"),
+    (re.compile(r"/((?:var/)?home|Users)/[^/\s\"']+"), r"/\1/<user>"),
+    (re.compile(rf"(?<!{_HEX}){_HEX}{{8}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{12}}(?!{_HEX})", re.I), "<uuid>"),
+    (re.compile(rf"(?<![0-9a-f:]){_HEX}{{2}}([:_-])(?:{_HEX}{{2}}\1){{4}}{_HEX}{{2}}(?![0-9a-f:])", re.I), "<mac>"),
+    (re.compile(rf"(?<![0-9a-z.]){_HEX}{{4}}\.{_HEX}{{4}}\.{_HEX}{{4}}(?![0-9a-z.])", re.I), "<mac>"),
+    (re.compile(rf"(?<![\w:])(?:{_HEX}{{1,4}}:){{7}}{_HEX}{{1,4}}(?![\w:])", re.I), "<ip>"),            # IPv6, whole
+    (re.compile(rf"(?<![\w:])(?:{_HEX}{{1,4}}:){{1,7}}(?::{_HEX}{{1,4}}){{1,7}}(?![\w:])", re.I), "<ip>"),  # a::b
+    (re.compile(rf"(?<![\w:])(?:{_HEX}{{1,4}}:){{1,7}}:(?![\w:])|(?<![\w:])::(?:{_HEX}{{1,4}}:){{0,6}}{_HEX}{{1,4}}(?![\w:])",
+                re.I), "<ip>"),                                                                            # a:: and ::b
+    (re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])"), "<ip>"),
+    # "serial: X", "SerialNumber=X", "serial no X", "S/N: X", "sn=X"; and "serial X" when X has a digit in it
+    (re.compile(r"((?:\bs/?n|serial(?:[ _-]?(?:number|num|no\.?|#))?)[\"']?\s*[:=#]\s*[\"']?)[^\s,;\"']+", re.I),
+     r"\1<serial>"),
+    (re.compile(r"(serial[ _-]?(?:number|num|no\.?|#)\s+)(?=\S*\d)[^\s,;\"']{4,}", re.I), r"\1<serial>"),
+    (re.compile(r"(\bserial\s+)(?=\S*\d)(?=\S*[A-Za-z])[^\s,;\"']{6,}", re.I), r"\1<serial>"),
+    # 12 or more hex digits with a letter among them: a machine id, an address written without colons, a key
+    (re.compile(rf"(?<![0-9a-z])(?=\d*[a-f]){_HEX}{{12,}}(?![0-9a-z])", re.I), "<id>"),
+]
+
+
+def _local_names(root="/"):
+    """[(text, marker)] for what names this headset and its user: the hostname in each form the system keeps it
+    (kernel, /etc/hostname, the "pretty" name), the user name, and the user's full name."""
+    host, user, full = set(), "", ""
+    try:
+        host.add(socket.gethostname())
+    except OSError:
+        pass
+    host.add(_read_capped(os.path.join(root, "etc/hostname")) or "")
+    for line in (_read_capped(os.path.join(root, "etc/machine-info")) or "").splitlines():
+        if line.startswith("PRETTY_HOSTNAME="):
+            host.add(line.split("=", 1)[1].strip().strip("\"'"))
+    host |= {h.split(".")[0] for h in host}
     try:
         user = getpass.getuser()
     except Exception:  # noqa: BLE001
-        user = ""
+        pass
+    try:
+        import pwd
+        full = pwd.getpwuid(os.getuid()).pw_gecos.split(",")[0].strip()
+    except Exception:  # noqa: BLE001 - no pwd module, or no entry
+        pass
+    out = [(h, "<host>") for h in host] + [(full, "<name>"), (user, "<user>")]
+    return sorted(((w, tag) for w, tag in out if w and len(w) > 2), key=lambda x: -len(x[0]))
+
+
+def scrubber(root="/"):
+    """A function that removes what could identify the person, the headset or their network from a line of text,
+    leaving a marker (MARKERS) where each thing was. docs/report-privacy.md lists every rule."""
     home = os.path.expanduser("~")
-    pats = [(re.compile(r"\b[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}\b", re.I), "<mac>"),
-            (re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I), "<uuid>"),
-            (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "<ip>"),
-            (re.compile(r"(serial(?:[ _-]?(?:number|no))?\s*[:=]\s*)\S+", re.I), r"\1<serial>")]
+    names = [(re.compile(r"(?<!\w)%s(?!\w)" % re.escape(w), re.I if tag == "<host>" else 0), tag)
+             for w, tag in _local_names(root)]
+    rules = _SCRUB[:1] + names + _SCRUB[1:]      # e-mail first: an address can hold the user's name
 
     def scrub(s):
         s = s or ""
         if home and home != "/":
             s = s.replace(home, "~")
-        for word, tag in ((host, "<host>"), (user, "<user>")):
-            if word and len(word) > 2:
-                s = re.sub(r"\b%s\b" % re.escape(word), tag, s)
-        for p, r in pats:
+        for p, r in rules:
             s = p.sub(r, s)
         return s
     return scrub
 
 
 def collect(root="/", scrub=None):
-    """Every readable charging-related value: {relative path: text}. Serial numbers, uevent files and the
-    usual sysfs back-links are skipped; values go through `scrub`."""
-    scrub = scrub or scrubber()
+    """Every readable charging-related value: {relative path: text}. Files named as identifiers (serial numbers
+    and the like) are not read and show as REMOVED; uevent files and the usual sysfs back-links are skipped; other
+    devices' batteries are left out and counted; values go through `scrub`."""
+    scrub = scrub or scrubber(root)
     out = {}
+    others = 0
 
     def walk(top, label, depth):
+        nonlocal others
         try:
             names = sorted(os.listdir(top))
         except OSError:
@@ -1067,11 +1124,16 @@ def collect(root="/", scrub=None):
             if os.path.islink(p) and depth > 0:
                 continue                      # sysfs back-links (device, subsystem …) loop
             if os.path.isdir(p):
-                if depth == 0 and label.endswith("power_supply") and \
-                        (_read_capped(os.path.join(p, "scope")) or "").lower() == "device":
-                    continue                  # a controller's or a Bluetooth device's battery: not the headset's
+                if depth == 0 and label.endswith("power_supply") and (OTHER_DEVICE.search(n) or
+                        (_read_capped(os.path.join(p, "scope")) or "").lower() == "device"):
+                    others += 1               # a controller's or a Bluetooth device's battery: not the headset's
+                    continue
+                if ID_NAME.search(n):
+                    continue
                 if depth < 3:
                     walk(os.path.realpath(p) if depth == 0 else p, f"{label}/{n}", depth + 1)
+            elif ID_NAME.search(n):
+                out[scrub(f"{label}/{n}")] = REMOVED
             elif os.path.isfile(p) and os.access(p, os.R_OK):
                 v = _read_capped(p)
                 if v is not None:
@@ -1091,6 +1153,8 @@ def collect(root="/", scrub=None):
                 v = _read_capped(os.path.join(d, f))
                 if v is not None:
                     out[scrub(f"{REPORT_IIO}/{dev}/{f}")] = scrub(v)
+    if others:
+        out[OTHERS_KEY] = f"<{others} left out: another device's battery, not the headset's>"
     return out
 
 
@@ -1279,10 +1343,16 @@ def os_info(root="/"):
             "build": rel.get("BUILD_ID"), "kernel": os.uname().release if hasattr(os, "uname") else None}
 
 
-def journal_lines(args, pattern=None, n=150, scrub=None, tag=False):
+def _left_out(n):
+    return f"({n} line{'s' if n != 1 else ''} left out: about another device or a wireless network, not the headset's charging)"
+
+
+def journal_lines(args, pattern=None, n=150, scrub=None, tag=False, deny=None):
     """`journalctl -o json` lines as 'HH:MM:SS message' (no hostname field), filtered, scrubbed, last n.
-    tag: put the sender (SYSLOG_IDENTIFIER) before each message, for a log that interleaves several."""
+    tag: put the sender (SYSLOG_IDENTIFIER) before each message, for a log that interleaves several.
+    deny: lines matching it are left out even when `pattern` matches, and one closing line says how many."""
     scrub = scrub or scrubber()
+    dropped = 0
     try:
         r = subprocess.run(["journalctl", "--no-pager", "-q", "-o", "json"] + args, capture_output=True, text=True,
                            timeout=30)
@@ -1296,6 +1366,9 @@ def journal_lines(args, pattern=None, n=150, scrub=None, tag=False):
         t, msg = e
         if pattern and not pattern.search(msg):
             continue
+        if deny and deny.search(msg):
+            dropped += 1
+            continue
         if tag:
             try:
                 ident = json.loads(raw).get("SYSLOG_IDENTIFIER") or "?"
@@ -1303,7 +1376,7 @@ def journal_lines(args, pattern=None, n=150, scrub=None, tag=False):
                 ident = "?"
             msg = f"{ident}: {msg}"
         out.append(time.strftime("%m-%d %H:%M:%S", time.gmtime(t)) + "Z " + scrub(msg))
-    return out[-n:] or ["(nothing)"]
+    return (out[-n:] or ["(nothing)"]) + ([_left_out(dropped)] if dropped else [])
 
 
 def valve_text(pattern, info, f0, steps, sleep, charger):
@@ -1348,7 +1421,7 @@ def _wait_enter(ask, prompt):
 def run_report(root="/", ask=input, say=print, guided=True, sleep_test=None, charger=None, out_dir=None,
                watch_s=30, sleep_wait_s=3600, awake_s=300, poll=2.0, clock=time.monotonic, slept=boot_sleep_total):
     """The guided report. `ask`/`say` are the console (tests pass their own). Returns the report's path."""
-    scrub = scrubber()
+    scrub = scrubber(root)
     say("charge-watch report: " + ("a few questions, then " if guided else "") +
         "one text file you can read before you share it.")
     say("It reads charging-related files and log lines on this headset. It sends nothing anywhere.\n")
@@ -1402,6 +1475,7 @@ def run_report(root="/", ask=input, say=print, guided=True, sleep_test=None, cha
                     sleep_test = False
             if sleep_test:
                 sleep = run_sleep_test(root, ask, say, scrub, sleep_wait_s, awake_s, poll, slept)
+    charger = scrub(charger).strip() or None if charger else None   # typed by the person: scrubbed like the rest
     pattern = diagnose(steps, user_plugged, sleep)
     title, explain = FINDINGS[pattern]
     info = os_info(root)
@@ -1410,8 +1484,12 @@ def run_report(root="/", ask=input, say=print, guided=True, sleep_test=None, cha
             "",
             "READ THIS BEFORE YOU SHARE IT. It holds charging values from this headset's system files, the charge",
             "daemon's, the USB-C negotiation logger's and the kernel's USB-C/charger log lines from this boot, and",
-            "your answers. Serial numbers, the hostname, user name, home folder, MAC and IP addresses are removed.",
-            "Nothing was sent anywhere.",
+            "your answers. Removed: serial numbers, the hostname, your user name and full name, home folders, MAC and",
+            "IP addresses, e-mail addresses, Wi-Fi names, UUIDs and long hex ids. Each shows as a marker:",
+            MARKERS + ".",
+            "Other devices' batteries (controllers, keyboards) and kernel lines about them or about Wi-Fi and",
+            "Bluetooth are left out, with a count. It cannot know every private word: a name you typed, or one a",
+            "charger or program wrote into a log, stays. Nothing was sent anywhere.",
             "", "== Result ==", title, "", textwrap.fill(explain, 110), "",
             "== For Valve support (copy and paste; one line on purpose) ==",
             valve_text(pattern, info, f0, steps, sleep, charger), "",
@@ -1433,7 +1511,7 @@ def run_report(root="/", ask=input, say=print, guided=True, sleep_test=None, cha
              f"(last {LOG_LINES} lines) =="]
     text += journal_lines(["-b", "-t", DAEMON, "-t", TYPEC_LOGGER], n=LOG_LINES, scrub=scrub, tag=True)
     text += ["", "== Kernel log, USB-C and charger lines, this boot (last 150) =="]
-    text += journal_lines(["-k", "-b"], KERNEL_LINES, n=150, scrub=scrub)
+    text += journal_lines(["-k", "-b"], KERNEL_LINES, n=150, scrub=scrub, deny=OTHER_DEVICE)
     ev = []
     try:
         with open(os.path.join(STATE_DIR, "events.jsonl")) as fh:
@@ -1536,15 +1614,16 @@ NOT_CHARGING = ("stuck", "no-input", "cant-keep-up", "discharge", "draining")
 COLLECT_EVERY = 3600   # s: the automatic snapshot (collect_on_alert) runs at most this often
 
 
-def journal_window(idents, t0, t1, scrub, kernel=False, pattern=None):
-    """Journal lines from t0 to t1 (epoch s) as 'MM-DD HH:MM:SSZ tag: message', any boot, scrubbed. No hostname."""
+def journal_window(idents, t0, t1, scrub, kernel=False, pattern=None, deny=None):
+    """Journal lines from t0 to t1 (epoch s) as 'MM-DD HH:MM:SSZ tag: message', any boot, scrubbed. No hostname.
+    deny: as in journal_lines."""
     args = ["journalctl", "--no-pager", "-q", "-o", "json", "--since", "@%d" % int(t0), "--until", "@%d" % math.ceil(t1)]
     args += ["_TRANSPORT=kernel"] if kernel else [x for i in idents for x in ("-t", i)]
     try:
         r = subprocess.run(args, capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as e:
         return [f"(journal not readable: {e})"]
-    out = []
+    out, dropped = [], 0
     for raw in r.stdout.splitlines():
         try:
             e = json.loads(raw)
@@ -1553,12 +1632,15 @@ def journal_window(idents, t0, t1, scrub, kernel=False, pattern=None):
         msg = message_text(e.get("MESSAGE"))
         if pattern and not pattern.search(msg):
             continue
+        if deny and deny.search(msg):
+            dropped += 1
+            continue
         t = int(e.get("__REALTIME_TIMESTAMP", "0")) / 1e6
         tag = "kernel" if kernel else (e.get("SYSLOG_IDENTIFIER") or "?")
         out.append(time.strftime("%m-%d %H:%M:%S", time.gmtime(t)) + "Z " + scrub(f"{tag}: {msg}"))
     if not out and r.returncode != 0:
         return [f"(journalctl failed: {scrub(r.stderr.strip())[:300]})"]
-    return out or ["(nothing in this window)"]
+    return (out or ["(nothing in this window)"]) + ([_left_out(dropped)] if dropped else [])
 
 
 def pd_caps(snap):
@@ -1611,7 +1693,7 @@ def last_not_charging(state_dir=None):
 def collect_bundle(root="/", minutes=5, around=None, out_dir=None, now=None, state_dir=None, why="on request"):
     """Writes ~/charge-watch-logs-<UTC time>.tar.gz and returns its path. Window: the last `minutes` before now, or
     `minutes` either side of `around` (epoch s; never past now)."""
-    scrub = scrubber()
+    scrub = scrubber(root)
     now = now or time.time()
     if around:
         t0, t1 = around - minutes * 60, min(around + minutes * 60, now)
@@ -1636,11 +1718,16 @@ def collect_bundle(root="/", minutes=5, around=None, out_dir=None, now=None, sta
         "sysfs.txt     power_supply, typec, usb_power_delivery, /run/deckardcharger and charger ADC values, now",
         "system.txt    SteamOS version, build and kernel",
         "events.txt    charge-watch's own warnings in that window", "",
-        "READ IT BEFORE YOU SHARE IT. Serial numbers, the hostname, user name, home folder, MAC and IP addresses are",
-        "removed. Nothing was sent anywhere. pd.txt and sysfs.txt are the state when this was made: plug the charger in",
+        "READ IT BEFORE YOU SHARE IT. Removed: serial numbers, the hostname, your user name and full name, home",
+        "folders, MAC and IP addresses, e-mail addresses, Wi-Fi names, UUIDs and long hex ids. Each shows as a marker:",
+        MARKERS + ".",
+        "Other devices' batteries (controllers, keyboards) and kernel lines about them or about Wi-Fi and Bluetooth",
+        "are left out, with a count. It cannot know every private word: a name a charger or program wrote into a log",
+        "stays. Nothing was sent anywhere. pd.txt and sysfs.txt are the state when this was made: plug the charger in",
         "first if you want its capabilities in them.", ""])
     files["journal.txt"] = "\n".join(journal_window(COLLECT_TAGS, t0, t1, scrub)) + "\n"
-    files["kernel.txt"] = "\n".join(journal_window((), t0, t1, scrub, kernel=True, pattern=KERNEL_LINES)) + "\n"
+    files["kernel.txt"] = "\n".join(journal_window((), t0, t1, scrub, kernel=True, pattern=KERNEL_LINES,
+                                                    deny=OTHER_DEVICE)) + "\n"
     pd = [f"Now: {short(f)}", "",
           f"Agreed contract: {f['contract_v']:g} V" if f["contract_v"] else "Agreed contract: none read "
           "(/run/deckardcharger/typec_contract)",
@@ -1710,7 +1797,11 @@ class AutoCollect:
 
         def go():
             try:
-                log_event({"t": time.time(), "event": "collected", "alert": k, "path": self.bundle()})
+                path = self.bundle()
+                home = os.path.expanduser("~")     # the events file gets attached to bug reports: no user name in it
+                if home != "/" and path.startswith(home + os.sep):
+                    path = "~" + path[len(home):]
+                log_event({"t": time.time(), "event": "collected", "alert": k, "path": path})
             except Exception as e:  # noqa: BLE001 - never stop the watcher over a log archive
                 _warn(f"collect failed: {e}")
         th = threading.Thread(target=go, daemon=True)
