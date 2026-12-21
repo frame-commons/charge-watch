@@ -995,11 +995,12 @@ time.sleep(30)
         os.chmod(stub, 0o755)
 
     def _run(self, env, d, extra, timeout):
+        """Startup grace off: a CI runner may have booted under five minutes ago, and the grace counts from boot."""
         import subprocess
         script = os.path.join(os.path.dirname(HERE), "charge_watch.py")
         try:
             return subprocess.run([sys.executable, script, "run", "--alert", "print", "--sysfs", os.path.join(d, "none")]
-                                  + extra, env=env, capture_output=True, text=True, timeout=timeout).stdout
+                                  + ["--startup-grace", "0"] + extra, env=env, capture_output=True, text=True, timeout=timeout).stdout
         except subprocess.TimeoutExpired as e:
             return (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
 
