@@ -119,6 +119,7 @@ The installer writes `~/.config/charge-watch/config.json`. Edit it, then `system
 ```json
 {
   "shutdown_at": 5,
+  "startup_grace": 300,
   "volume_floor": 0.8,
   "beeps": 3,
   "repeat": 60,
@@ -131,7 +132,14 @@ and not charging (plugged in or not) for a minute of real time, it warns, counts
 off. Every source has to agree it isn't charging (the gauge current both ways, and the battery status), so any doubt
 means no shutdown. Charging that lasts 30 s during the countdown cancels it; a flicker doesn't. If the headset sleeps
 in between, it starts over when it wakes, and never powers off straight from waking. If the power-off fails, it says
-so out loud and tries again. It uses SteamOS's own power-off helper
+so out loud and tries again.
+
+It never powers off in the first `startup_grace` seconds after boot (default 300; awake time, so sleep doesn't count;
+`0` = no grace, at most 3600), so a headset switched on at a low battery gives you time to plug in. **To cancel a
+countdown:** press **Cancel shutdown** on the warning notification, where your desktop shows one with buttons, or run
+`charge-watch cancel` (in a terminal, or over ssh). It says "Shutdown cancelled" and stays off until the battery charges
+for 30 s, climbs back above `shutdown_at`, or the headset sleeps; then it is armed again. Whether the notification and
+its button show inside VR is untested; `charge-watch cancel` always works. It uses SteamOS's own power-off helper
 (`steamos-poweroff-now`, then `systemctl poweroff`), so it needs no root. Both work as the normal user on a Frame
 from a terminal; that they also work from the background service is what tester step 4 checks. **Why:** #2879 has several units that ran to 0 % and never charged
 again, even on a good charger. 5 % is a guess, not a measured margin.
@@ -227,6 +235,7 @@ charge-watch status [--json]                     one reading, the verdict (exit 
 charge-watch replay FILE [--json] [--shutdown-at PCT]   run the rules over a saved journal
 charge-watch test-alert [--push]                 play the warning once (and send a test push)
 charge-watch test-shutdown                       play the shutdown warning; shows the power-off command, runs nothing
+charge-watch cancel                              cancel a shutdown countdown under way
 charge-watch report [--sleep-test] [--quick]     the guided check: one text file with a result and a Valve paragraph
 charge-watch collect [--last] [--minutes N]      the raw logs, PD capabilities and sysfs state, one .tar.gz for #2879
 ```

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Tests on synthetic journals and sysfs trees (tests/fixtures.py). Run: python3 -m unittest discover tests"""
-import contextlib, io, json, os, sys, tempfile, unittest, unittest.mock, wave
+import contextlib, io, json, os, sys, tempfile, time, unittest, unittest.mock, wave
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE)); sys.path.insert(0, HERE)
@@ -1096,6 +1096,121 @@ class GuardTiming(unittest.TestCase):
         self.assertEqual([k for _, k in self.feed(g, [30, 40])], ["poweroff"])
 
 
+class StartupGraceAndCancel(unittest.TestCase):
+    """The first minutes after boot never power off, and the person can cancel a countdown."""
+    s, feed = GuardTiming.s, GuardTiming.feed
+
+    def test_no_shutdown_inside_the_startup_grace(self):
+        g = cw.ShutdownGuard(5, hold=60, countdown=60, grace=300, booted_at=0)
+        got = self.feed(g, range(0, 500, 10))
+        self.assertEqual([k for _, k in got], ["shutdown-warn", "poweroff"])
+        self.assertGreaterEqual(got[0][0], 360)          # the hold only starts once the grace is over
+
+    def test_grace_counts_from_boot_not_from_the_first_sample(self):
+        g = cw.ShutdownGuard(5, hold=60, countdown=60, grace=300, booted_at=0)
+        got = self.feed(g, range(1000, 1100, 10))       # started long after boot: no grace left
+        self.assertEqual(got[0], (1060, "shutdown-warn"))
+
+    def test_replay_has_no_grace_unless_asked(self):
+        low = [dict(LOW_UNPLUGGED, soc=4)] * 30
+        plain = replay(low, **{"shutdown-at": 5})
+        graced = replay(low, **{"shutdown-at": 5, "startup-grace": 120})
+        t0 = lambda r: r["alerts"][0]["t"] - 1_800_000_000.0
+        self.assertEqual(kinds(plain)[0], "shutdown-warn"); self.assertEqual(kinds(graced)[0], "shutdown-warn")
+        self.assertGreaterEqual(t0(graced) - t0(plain), 100)
+
+    def test_cancel_stops_the_countdown_and_holds_while_still_low(self):
+        g = cw.ShutdownGuard(5, hold=60, countdown=60)
+        got = self.feed(g, range(0, 61, 20))
+        self.assertEqual([k for _, k in got], ["shutdown-warn"])
+        self.assertEqual(g.hold_off(70), ["shutdown-held"])
+        self.assertEqual(self.feed(g, range(80, 600, 20)), [])          # still low, still not charging: quiet
+
+    def test_after_a_cancel_charging_rearms_it(self):
+        g = cw.ShutdownGuard(5, hold=60, countdown=60)
+        self.feed(g, range(0, 61, 20)); g.hold_off(70)
+        self.assertEqual(self.feed(g, range(80, 141, 20), fg_cur=0.5), [])   # charged 60 s: re-armed, nothing said
+        got = self.feed(g, range(160, 400, 20))                             # the charger gave up again
+        self.assertEqual([k for _, k in got], ["shutdown-warn", "poweroff"])
+
+    def test_after_a_cancel_sleep_rearms_it(self):
+        g = cw.ShutdownGuard(5, hold=60, countdown=60)
+        self.feed(g, range(0, 61, 20)); g.hold_off(70)
+        got = self.feed(g, range(3000, 3300, 20))                           # woke an hour later, still low
+        self.assertEqual([k for _, k in got], ["shutdown-warn", "poweroff"])
+
+    def test_cancel_with_nothing_under_way_does_nothing(self):
+        g = cw.ShutdownGuard(5, hold=60)
+        self.assertEqual(g.hold_off(0), [])
+        self.feed(g, [0], soc=50)
+        self.assertEqual(g.hold_off(10), [])
+        self.assertEqual(cw.ShutdownGuard(None).hold_off(0), [])
+        self.assertFalse(g.held)
+
+    def test_cancel_during_the_hold_also_counts(self):
+        g = cw.ShutdownGuard(5, hold=60, countdown=60)
+        self.feed(g, [0, 20])
+        self.assertEqual(g.hold_off(30), ["shutdown-held"])
+        self.assertEqual(self.feed(g, range(40, 400, 20)), [])
+
+    def test_cancel_request_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertFalse(cw.take_cancel(d))
+            cw.request_cancel(d)
+            self.assertTrue(cw.take_cancel(d)); self.assertFalse(cw.take_cancel(d))     # used up
+            cw.request_cancel(d)
+            self.assertFalse(cw.take_cancel(d, now=time.time() + cw.CANCEL_FRESH + 5))  # stale: dropped
+            self.assertFalse(os.path.exists(cw.cancel_path(d)))
+
+    def test_cancel_command(self):
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(cw, "STATE_DIR", d):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cw.main(["cancel"]), 0)
+            self.assertTrue(cw.take_cancel(d)); self.assertIn("cancel", out.getvalue())
+
+    def _notify(self, d, body):
+        _stub(d, "notify-send", body)
+        cw._ACTIONS.clear()
+        return unittest.mock.patch.dict(os.environ, {"PATH": d + os.pathsep + os.environ["PATH"]})
+
+    def test_notification_button_leaves_a_cancel_request(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as st:
+            with self._notify(d, 'case "$1" in --help) echo "  -A, --action=[NAME=]Text  --wait";; *) echo cancel;; esac'):
+                th = cw.offer_cancel("Shutting down in 60 seconds.", 60, state_dir=st)
+                self.assertIsNotNone(th); th.join(10)
+            cw._ACTIONS.clear()
+            self.assertTrue(cw.take_cancel(st))
+
+    def test_dismissed_notification_cancels_nothing(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as st:
+            with self._notify(d, 'case "$1" in --help) echo "--action --wait";; *) echo 1;; esac'):
+                cw.offer_cancel("x", 60, state_dir=st).join(10)
+            cw._ACTIONS.clear()
+            self.assertFalse(cw.take_cancel(st))
+
+    def test_old_notify_send_gets_no_button(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self._notify(d, 'echo "Usage: notify-send [OPTION...] <SUMMARY> [BODY]"'):
+                self.assertIsNone(cw.offer_cancel("x", 60))
+            cw._ACTIONS.clear()
+
+    def test_settings_startup_grace(self):
+        a = cw.argparse.Namespace()
+        self.assertEqual(cw.settings(a, {})["startup_grace"], 300)
+        self.assertEqual(cw.settings(a, {"startup_grace": 0})["startup_grace"], 0)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(cw.settings(a, {"startup_grace": 99999})["startup_grace"], 3600)
+            self.assertEqual(cw.settings(a, {"startup_grace": "soon"})["startup_grace"], 300)
+        self.assertEqual(cw.settings(cw.argparse.Namespace(startup_grace=60), {"startup_grace": 600})["startup_grace"], 60)
+
+    def test_held_message_is_honest(self):
+        m = cw.MESSAGES["shutdown-held"].lower()
+        self.assertIn("charger that works", m); self.assertNotIn("protect", m)
+        self.assertIn("shutdown-held", cw.TITLES)
+
+
 class Settings(unittest.TestCase):
     def test_bad_config_values_fall_back(self):
         a = cw.argparse.Namespace()
@@ -1187,7 +1302,9 @@ class Speech(unittest.TestCase):
                 self.assertGreater(w.getnframes(), 8000, kind)
                 self.assertLessEqual(w.getnframes() / 16000, 15.0, kind)     # the publishing check's bound
         for kind in cw.MESSAGES:
-            self.assertIn(kind, cw.SPOKEN)
+            if kind not in cw.UNVOICED:
+                self.assertIn(kind, cw.SPOKEN)
+        self.assertFalse(set(cw.UNVOICED) & set(cw.SPOKEN))      # remade with a clip: take it off UNVOICED
 
     def test_dummy_only_spd_say_is_not_speech(self):
         self.stub("spd-say", 'case "$1" in -O) printf "OUTPUT MODULES\\ndummy\\n";; esac')

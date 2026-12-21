@@ -7,6 +7,7 @@
   charge-watch replay FILE [--json]     run the rules over a saved journal (journalctl -o json) and list alerts
   charge-watch test-alert [--push]      play the warning once (and send a test push), to check it reaches you
   charge-watch test-shutdown            play the low-battery shutdown warning; shows the power-off command, runs nothing
+  charge-watch cancel                   cancel a shutdown countdown (also a button on the warning, where shown)
   charge-watch report [--sleep-test]    guided unplug/plug check (and sleep test) -> one text file to read and share
   charge-watch collect [--last]         the raw charge daemon + USB-C/PD logs, PD capabilities, sysfs -> one .tar.gz
 
@@ -45,7 +46,10 @@ below. Optional phone push (ntfy, Pushover, Discord, any webhook) is set in ~/.c
 Optional auto-shutdown (--shutdown-at N, off by default): at N % or below and not charging, plugged in or not, it
 warns, counts down --countdown s, and powers off, unless charging starts first. It is a last resort, not protection:
 #2879 has units that drained while powered off on a stuck charger and never came back. After it shuts down, unplug
-it and charge it on a charger that works. It cannot help while the headset is asleep.
+it and charge it on a charger that works. It cannot help while the headset is asleep. It never powers off in the first
+--startup-grace s after boot (default 300, awake time). `charge-watch cancel`, or the Cancel button on the warning where
+the desktop shows one, stops a countdown and holds off until the battery charges again, climbs back above N %, or the
+headset sleeps.
 
 Blind spots: it runs only while the headset is awake. Asleep (charging by firmware) and powered off it cannot
 watch or warn, and #2879 has units that died in exactly those states.
@@ -319,7 +323,7 @@ def merge_sysfs(s, sysfs):
 DEFAULTS = {"drop": 2, "window": 600, "hold": 60, "drain_hold": 90, "slow_hold": 120, "repeat": 60,
             "repeat_low": 30, "low": 15, "hot": 42.0, "full": 95, "replug": 45, "heat_window": 600,
             "volume_floor": 0.8, "beeps": 3, "push_repeat": 600,
-            "shutdown_at": None, "shutdown_hold": 60, "countdown": 60, "voice": "auto"}
+            "shutdown_at": None, "shutdown_hold": 60, "countdown": 60, "startup_grace": 300, "voice": "auto"}
 
 MESSAGES = {
     "stuck": "Power warning. Plugged in, but the charger is stuck and taking no power. "
@@ -337,6 +341,8 @@ MESSAGES = {
     "shutdown-warn": "Battery low and not charging. Shutting down in {countdown} seconds. "
                      "Plug into a charger that works to cancel.",
     "shutdown-cancel": "Charging. Shutdown cancelled.",
+    "shutdown-held": "Shutdown cancelled. It won't shut down again until the battery has charged. "
+                     "Plug into a charger that works.",
     "poweroff-failed": "Could not shut down by itself. The battery is nearly empty: shut the headset down now, "
                        "or plug it into a charger that works.",
     "poweroff": "Shutting down now. Unplug this charger: the battery can still drain while off. "
@@ -346,6 +352,7 @@ TITLES = {"stuck": "charger stuck, not charging", "no-input": "plugged in, no po
           "cant-keep-up": "charger can't keep up", "hot": "charging limited by battery temperature", "discharge": "discharging while plugged in",
           "draining": "battery dropping while plugged in", "slow": "slow 5 V charger", "ok": "charging again",
           "shutdown-warn": "low battery, shutting down soon", "shutdown-cancel": "shutdown cancelled",
+          "shutdown-held": "shutdown cancelled by you",
           "poweroff": "shut down, battery low: unplug it", "poweroff-failed": "could not shut down, do it by hand",
           "test": "test alert"}
 SEVERE = ("stuck", "no-input", "hot", "cant-keep-up", "discharge", "draining")  # most specific first
@@ -553,14 +560,32 @@ class ShutdownGuard:
     `hold` s, step() returns 'shutdown-warn'; `countdown` s later 'poweroff', unless charging lasts `ok_hold` s
     or the battery climbs above `at` first ('shutdown-cancel').
 
+    Startup grace: nothing is armed before `booted_at + grace` (booted_at defaults to the first sample's `now`; the
+    service passes 0, CLOCK_MONOTONIC's origin, so the grace counts awake seconds since boot). hold_off() is the
+    person's cancel: it stops a countdown or a hold under way ('shutdown-held') and keeps the guard quiet until
+    charging lasts `ok_hold` s, the battery climbs above `at`, or a gap (sleep) starts it all over.
+
     Every time here is `now`, the moment a sample is *processed* (time.monotonic() when live), never the sample's
     own timestamp: journal replays, sleep and clock steps must not shorten the hold or the countdown. A gap of more
     than `gap` s between samples (the headset slept, or the daemon went quiet) starts it all over."""
 
-    def __init__(self, at=None, hold=DEFAULTS["shutdown_hold"], countdown=DEFAULTS["countdown"], ok_hold=30, gap=90):
+    def __init__(self, at=None, hold=DEFAULTS["shutdown_hold"], countdown=DEFAULTS["countdown"], ok_hold=30, gap=90,
+                 grace=0, booted_at=None):
         self.at, self.hold, self.countdown, self.ok_hold, self.gap = at, hold, countdown, ok_hold, gap
+        self.grace, self.booted_at = grace or 0, booted_at
         self.since = self.deadline = self.ok_since = self.last = None
-        self.done = False
+        self.done = self.held = False
+
+    def in_grace(self, now):
+        return self.booted_at is not None and now < self.booted_at + self.grace
+
+    def hold_off(self, now=None):
+        """The person said cancel. Returns ['shutdown-held'] if a hold or countdown was under way, else []."""
+        if not self.at or self.done or (self.since is None and self.deadline is None):
+            return []
+        self.since = self.deadline = None
+        self.held = True
+        return ["shutdown-held"]
 
     def _reset(self):
         out = ["shutdown-cancel"] if self.deadline is not None else []
@@ -574,10 +599,14 @@ class ShutdownGuard:
         soc = s.get("soc")
         if soc is None:          # a partial block says nothing about the battery
             return []
+        if self.booted_at is None:
+            self.booted_at = now
         if self.last is not None and now - self.last > self.gap:
             self.since = self.deadline = self.ok_since = None     # stale: start over, silently
+            self.held = False                                     # a cancel lasts until the headset sleeps
         self.last = now
         if soc > self.at:
+            self.held = False
             return self._reset()
         if not_charging_for_sure(s):
             self.ok_since = None
@@ -585,7 +614,10 @@ class ShutdownGuard:
             if self.ok_since is None:
                 self.ok_since = now
             if now - self.ok_since >= self.ok_hold:
+                self.held = False
                 return self._reset()
+            return []
+        if self.held or self.in_grace(now):
             return []
         if self.deadline is not None:
             if now >= self.deadline:
@@ -702,6 +734,9 @@ SPOKEN = {
     "shutdown-cancel": MESSAGES["shutdown-cancel"], "poweroff": MESSAGES["poweroff"],
     "poweroff-failed": MESSAGES["poweroff-failed"], "test": "This is a charge-watch test.",
 }
+# Lines with no bundled clip yet (no Kokoro run since they were added): the chime, the notification and, where one
+# works, a text-to-speech engine carry them. 'shutdown-held' answers a cancel the person just gave, so they are there.
+UNVOICED = ("shutdown-held",)
 VOICE_MODES = ("auto", "tts", "off")
 
 
@@ -805,7 +840,7 @@ def message(kind, opts=None):
 
 
 def alert(kind, mode="auto", say_cmd=None, volume_floor=DEFAULTS["volume_floor"], beeps=DEFAULTS["beeps"], text=None,
-          voice="auto", spoken=None, note=None):
+          voice="auto", spoken=None, note=None, notify=True):
     """The alarm (loud: see Loud), a desktop notification where one is shown, and speech if a speech command
     exists. mode: auto | chime | speech | print. `note` is written (printed, in the notification), never spoken.
     Never raises."""
@@ -813,7 +848,7 @@ def alert(kind, mode="auto", say_cmd=None, volume_floor=DEFAULTS["volume_floor"]
     print(f"{time.strftime('%H:%M:%S')} {kind}: {msg}" + (f"\n  {note}" if note else ""), flush=True)
     if mode == "print":
         return
-    calm = kind in ("ok", "slow", "shutdown-cancel")
+    calm = kind in ("ok", "slow", "shutdown-cancel", "shutdown-held")
     try:
         with Loud(0 if calm else volume_floor):
             if mode in ("auto", "chime"):
@@ -821,11 +856,11 @@ def alert(kind, mode="auto", say_cmd=None, volume_floor=DEFAULTS["volume_floor"]
                 if player:
                     fd, wav = tempfile.mkstemp(suffix=".wav"); os.close(fd)
                     try:
-                        chime_wav(wav, "ok" if kind in ("ok", "shutdown-cancel") else "warn", beeps=1 if calm else beeps)
+                        chime_wav(wav, "ok" if kind in ("ok", "shutdown-cancel", "shutdown-held") else "warn", beeps=1 if calm else beeps)
                         _run_quiet([player, wav], 20)
                     finally:
                         os.unlink(wav)
-                if shutil.which("notify-send"):
+                if notify and shutil.which("notify-send"):
                     _run_quiet(["notify-send", "-a", "charge-watch", "-u", "normal" if calm else "critical",
                                 "Steam Frame: " + TITLES.get(kind, kind), msg + (f"\n{note}" if note else "")], 10)
             if mode in ("auto", "speech"):
@@ -912,6 +947,73 @@ def power_off():
         except (OSError, subprocess.SubprocessError):
             pass
     return None
+
+
+# ---------- cancelling a shutdown ----------
+# `charge-watch cancel` and the notification's Cancel button both leave this file; the service takes it within a few
+# seconds. A request older than CANCEL_FRESH s is dropped, so a stale one can never hold off a later shutdown.
+
+CANCEL_FRESH = 120
+
+
+def cancel_path(state_dir=None):
+    return os.path.join(state_dir or STATE_DIR, "cancel-request")
+
+
+def request_cancel(state_dir=None):
+    os.makedirs(state_dir or STATE_DIR, exist_ok=True)
+    with open(cancel_path(state_dir), "w") as f:
+        f.write(f"{time.time()}\n")
+
+
+def take_cancel(state_dir=None, now=None):
+    """True if a fresh cancel request was waiting; the request is used up either way."""
+    p = cancel_path(state_dir)
+    try:
+        age = (time.time() if now is None else now) - os.path.getmtime(p)
+        os.unlink(p)
+    except OSError:
+        return False
+    return age <= CANCEL_FRESH
+
+
+_ACTIONS = {}
+
+
+def notify_has_actions():
+    """notify-send of libnotify 0.7.10 or later takes --action and --wait (it prints the key of the button pressed)."""
+    if "v" not in _ACTIONS:
+        ok = False
+        if shutil.which("notify-send"):
+            try:
+                r = subprocess.run(["notify-send", "--help"], capture_output=True, text=True, timeout=5)
+                ok = "--action" in r.stdout and "--wait" in r.stdout
+            except (OSError, subprocess.SubprocessError):
+                pass
+        _ACTIONS["v"] = ok
+    return _ACTIONS["v"]
+
+
+def offer_cancel(text, seconds, state_dir=None):
+    """The shutdown warning as a notification with a Cancel button, in a thread; a press leaves a cancel request.
+    Returns the thread, or None where notify-send has no buttons (the plain notification is then sent as before).
+    Whether a notification shows inside VR at all is untested."""
+    if not notify_has_actions():
+        return None
+
+    def go():
+        try:
+            r = subprocess.run(["notify-send", "-a", "charge-watch", "-u", "critical", "-t", str(int(seconds * 1000)),
+                                "--wait", "--action=cancel=Cancel shutdown",
+                                "Steam Frame: " + TITLES["shutdown-warn"], text],
+                               capture_output=True, text=True, timeout=seconds + 30)
+            if r.stdout.strip().splitlines()[-1:] == ["cancel"]:
+                request_cancel(state_dir)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    th = threading.Thread(target=go, daemon=True)
+    th.start()
+    return th
 
 
 def load_config(path=None):
@@ -1812,7 +1914,7 @@ class AutoCollect:
 # ---------- commands ----------
 
 SETTINGS = {"repeat": int, "repeat_low": int, "volume_floor": float, "beeps": int, "push_repeat": int,
-            "shutdown_at": int, "countdown": int, "shutdown_hold": int, "alert": str, "say_cmd": str, "voice": str}
+            "shutdown_at": int, "countdown": int, "shutdown_hold": int, "startup_grace": int, "alert": str, "say_cmd": str, "voice": str}
 ALERT_MODES = ("auto", "chime", "speech", "print")
 
 
@@ -1856,6 +1958,9 @@ def settings(a, cfg):
     if o["shutdown_at"] is not None and not 1 <= o["shutdown_at"] <= 30:
         _warn(f"shutdown_at={o['shutdown_at']} is outside 1-30 %; auto-shutdown is OFF")
         o["shutdown_at"] = None
+    if o["startup_grace"] > 3600:
+        _warn(f"startup_grace={o['startup_grace']} is over 3600 s; using 3600")
+        o["startup_grace"] = 3600
     return o
 
 
@@ -1863,17 +1968,19 @@ def describe_settings(o, cfg):
     sv = push_services(cfg)
     return (f"repeat {o['repeat']} s ({o['repeat_low']} s at {DEFAULTS['low']} % or below), "
             f"volume floor {o['volume_floor']}, beeps {o['beeps']}, "
-            f"auto-shutdown {'at ' + str(o['shutdown_at']) + ' %' if o['shutdown_at'] else 'off'}, "
+            f"auto-shutdown {'at ' + str(o['shutdown_at']) + ' %, not in the first ' + str(o['startup_grace']) + ' s after boot' if o['shutdown_at'] else 'off'}, "
             f"push {', '.join(sv) if sv else 'off'}, speech: {speech_path(o['voice'], _say(o))}")
 
 
 def watchers(a, o):
     return (Rules(drop=a.drop, window=a.window, hold=a.hold), Announcer(o["repeat"], o["repeat_low"]),
-            ShutdownGuard(o["shutdown_at"], hold=o["shutdown_hold"], countdown=o["countdown"]))
+            ShutdownGuard(o["shutdown_at"], hold=o["shutdown_hold"], countdown=o["countdown"], grace=o["startup_grace"]))
 
 
 def cmd_replay(a):
     o = settings(a, {})
+    if getattr(a, "startup_grace", None) is None:
+        o["startup_grace"] = 0           # a saved journal rarely starts at boot: no grace unless asked for
     rules, ann, guard = watchers(a, o)
     alerts, events, n, last = [], [], 0, None
     for s in samples_from_lines(load_saved(a.file)):
@@ -2005,9 +2112,23 @@ def cmd_test_shutdown(a):
     alert("poweroff", o["alert"], _say(o), o["volume_floor"], 1, voice=o["voice"])
     c = poweroff_command()
     print("test only, nothing powered off. It would run: " + (" ".join(c) if c else "(no power-off command found)"))
-    print("auto-shutdown is " + (f"ON at {o['shutdown_at']} %" if o["shutdown_at"] else
+    print("auto-shutdown is " + (f"ON at {o['shutdown_at']} %, not in the first {o['startup_grace']} s after boot; "
+                                 "cancel a countdown with `charge-watch cancel`" + (" or the notification's button"
+                                 if notify_has_actions() else "") if o["shutdown_at"] else
                                  'OFF (turn it on with "shutdown_at": 5 in ' + (a.config or CONFIG) + ")"))
     return 0 if c else 1
+
+
+def cmd_cancel(a):
+    try:
+        request_cancel()
+    except OSError as e:
+        _warn(f"could not leave the cancel request: {e}")
+        return 1
+    print("Asked charge-watch to cancel the shutdown. It says so out loud within a few seconds if one was under way;\n"
+          "it stays off until the battery charges again or climbs back above the threshold, or the headset sleeps.\n"
+          "Then plug into a charger that works.")
+    return 0
 
 
 DAEMON_SILENT = 90  # s without a finished daemon block -> poll sysfs until it comes back
@@ -2017,6 +2138,8 @@ def cmd_run(a):
     cfg = load_config(a.config)
     o = settings(a, cfg)
     rules, ann, guard = watchers(a, o)
+    guard.booted_at = 0.0                # time.monotonic() counts from boot (Linux), sleep excluded: grace = awake s
+    take_cancel()                        # a request left from before this start is stale by definition
     gate = PushGate(o["push_repeat"])
     snapshot = AutoCollect(cfg.get("collect_on_alert") is True)
     use_daemon = not a.sysfs_only and journal_readable()
@@ -2037,13 +2160,28 @@ def cmd_run(a):
             th = threading.Thread(target=push, args=(k, text + (" " + note if note else ""), cfg, s.get("soc")),
                                   daemon=True)
             th.start()
+        button = offer_cancel(text, o["countdown"]) if k == "shutdown-warn" else None
         alert(k, o["alert"], _say(o), o["volume_floor"], 1 if k == "poweroff" else o["beeps"], text=text, voice=o["voice"],
-              note=note)
+              note=note, notify=button is None)
         return th
+
+    last = {"s": None}
+
+    def check_cancel():
+        if not take_cancel():
+            return
+        got = guard.hold_off(time.monotonic())
+        log_event({"t": time.time(), "event": "cancel", "held": bool(got)})
+        if got:
+            fire("shutdown-held", last["s"] or {"t": time.time()})
+        else:
+            print("charge-watch: cancel asked, but no shutdown was under way", flush=True)
 
     naps = SleepNote()
 
     def handle(s):
+        last["s"] = s
+        check_cancel()
         nap = naps.step(s)
         if nap:
             log_event(nap)
@@ -2069,11 +2207,15 @@ def cmd_run(a):
     if not use_daemon:
         while True:
             handle(read_sysfs(a.sysfs))
-            time.sleep(a.every)
+            end = time.monotonic() + a.every
+            while time.monotonic() < end:
+                time.sleep(min(2.0, max(0.0, end - time.monotonic())))
+                check_cancel()
     jf, bp = JournalFollower(), BlockParser()
     last_block, last_poll, silent = time.time(), 0.0, False
     try:
         while True:
+            check_cancel()
             done = []
             for t, line in jf.lines(timeout=5):
                 s = bp.feed(t, line)
@@ -2119,6 +2261,9 @@ def main(argv=None):
                         help="power off at this battery %% or below when not charging (default off; 5 is a reasonable start)")
         sp.add_argument("--countdown", type=int, help=f"seconds of warning before that power-off "
                                                       f"(default {DEFAULTS['countdown']})")
+        sp.add_argument("--startup-grace", type=int, metavar="S",
+                        help=f"no auto-shutdown in the first S seconds after boot (default {DEFAULTS['startup_grace']}; "
+                             "replay: none unless given)")
         sp.add_argument("--shutdown-hold", type=int, help=f"seconds low and not charging before the warning "
                                                           f"(default {DEFAULTS['shutdown_hold']})")
 
@@ -2143,6 +2288,7 @@ def main(argv=None):
     ta.add_argument("--push", action="store_true", help="also send a test push to the services in the config")
     ts = sub.add_parser("test-shutdown"); alert_args(ts)
     ts.add_argument("--shutdown-at", type=int, help=argparse.SUPPRESS); ts.add_argument("--countdown", type=int, help=argparse.SUPPRESS)
+    sub.add_parser("cancel", help="cancel a shutdown countdown under way (the running service picks it up)")
     rep = sub.add_parser("report", help="a guided check that writes one text file to read, then share if you want",
                          description="Writes a plain-text charging report: what the headset sees as you unplug and plug "
                                      "the charger, optionally whether it charges while asleep, a result in plain "
@@ -2163,7 +2309,7 @@ def main(argv=None):
     co.add_argument("--root", default="/", help=argparse.SUPPRESS)
     a = p.parse_args(argv)
     return {"run": cmd_run, "report": cmd_report, "collect": cmd_collect, "status": cmd_status, "replay": cmd_replay, "test-alert": cmd_test_alert,
-            "test-shutdown": cmd_test_shutdown}[a.cmd](a)
+            "test-shutdown": cmd_test_shutdown, "cancel": cmd_cancel}[a.cmd](a)
 
 
 def _term(signum, frame):
