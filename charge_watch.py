@@ -32,6 +32,9 @@ Warnings. Each must last its whole hold time, and none fires at 95 % or above or
   no-input      plugged in, but under 0.05 A comes in, or Input OK 0 without QPH2 (the power-bank variant), or
                 pm8550b-charger aicl_state 66560 with its online 0: one tester's 50 mA signature (#2879), named in a
                 written "likely" note (status, notification, push), never spoken; skipped where the file is missing
+  no-power      the USB-C port saw a charger on the CC line (tcpm reached SNK_DEBOUNCED, in typec-logger-wrapper.sh's
+                lines) but VBUS never came, for the whole hold: no power at all, so every other reading says unplugged.
+                Needs the journal (not with --sysfs-only); said with the no-input clip
   Low current alone counts for neither while the charger chip reads Input OK 1 and CV 1: a full or
   charge-limited battery topping off (a healthy unit on Valve's 45 W charger, #2879).
   cant-keep-up  the gauge shows the battery losing charge while real current comes in: charger too weak
@@ -187,9 +190,45 @@ class BlockParser:
         return None
 
 
-def samples_from_lines(pairs):
+# The USB-C port's own log (tcpm, as SteamOS's typec-logger-wrapper.sh writes it). A charger's pull-up on the CC
+# line is seen first; the port then waits in SNK_DEBOUNCED for VBUS, and goes on to SNK_ATTACHED the moment VBUS
+# is there (in our own 41 plug-ins, within a millisecond). Since Linux's tcpm stopped resetting the port there, a
+# charger whose VBUS never arrives leaves it waiting in SNK_DEBOUNCED with nothing more logged: the cable is seen,
+# no power is, and the power supply stays offline, so every other rule reads the headset as unplugged.
+TCPM_LINE = re.compile(r"(?<!pending )state change \w+ -> \w+|\bVBUS (?:on|off)\b|\[state \w+, polarity")
+TCPM_STATE = re.compile(r"(?<!pending )state change \w+ -> (\w+)")
+
+
+class PortWatch:
+    """Reads the tcpm lines; waiting(t) is how long a charger has been seen on the CC line with no VBUS, or None."""
+
+    def __init__(self):
+        self.since = None
+
+    def feed(self, t, line):
+        m = TCPM_STATE.search(line)
+        if m:
+            st = m.group(1)
+            if st == "SNK_DEBOUNCED":
+                if self.since is None:
+                    self.since = t
+            else:                         # attached (VBUS came), unattached, reset, a role swap: not waiting
+                self.since = None
+        elif re.search(r"\bVBUS on\b", line) or (re.search(r"\[state \w+, polarity", line) and "disconnected]" in line):
+            self.since = None
+
+    def waiting(self, t):
+        return None if self.since is None else max(0.0, t - self.since)
+
+
+def samples_from_lines(pairs, port=None):
+    """Status blocks from the daemon's lines. tcpm lines among them go to `port` (a PortWatch) and nowhere else."""
     bp = BlockParser()
     for t, line in pairs:
+        if TCPM_LINE.search(line):
+            if port is not None:
+                port.feed(t, line)
+            continue
         s = bp.feed(t, line)
         if s:
             yield s
@@ -329,6 +368,8 @@ MESSAGES = {
     "stuck": "Power warning. Plugged in, but the charger is stuck and taking no power. "
              "Reseat the cable, or try another charger or cable.",
     "no-input": "Power warning. Plugged in, but no power is coming in. Reseat the cable, or try another charger or cable.",
+    "no-power": "Power warning. A charger is connected, but no power reaches the headset. Reseat the cable, or try "
+                "another charger or cable. If none of them works, contact Steam Support.",
     "cant-keep-up": "Power warning. The charger can't keep up and the battery is going down. "
                     "Use a stronger charger or a better cable.",
     "discharge": "Power warning. Plugged in, but the battery is discharging. Reseat the cable, or try another charger or cable.",
@@ -349,13 +390,14 @@ MESSAGES = {
                 "Charge it on a different charger, and check the battery goes up.",
 }
 TITLES = {"stuck": "charger stuck, not charging", "no-input": "plugged in, no power coming in",
+          "no-power": "charger connected, no power at all",
           "cant-keep-up": "charger can't keep up", "hot": "charging limited by battery temperature", "discharge": "discharging while plugged in",
           "draining": "battery dropping while plugged in", "slow": "slow 5 V charger", "ok": "charging again",
           "shutdown-warn": "low battery, shutting down soon", "shutdown-cancel": "shutdown cancelled",
           "shutdown-held": "shutdown cancelled by you",
           "poweroff": "shut down, battery low: unplug it", "poweroff-failed": "could not shut down, do it by hand",
           "test": "test alert"}
-SEVERE = ("stuck", "no-input", "hot", "cant-keep-up", "discharge", "draining")  # most specific first
+SEVERE = ("stuck", "no-input", "no-power", "hot", "cant-keep-up", "discharge", "draining")  # most specific first
 URGENT = SEVERE + ("shutdown-warn", "poweroff", "poweroff-failed")
 
 
@@ -418,6 +460,7 @@ class Rules:
         self.heat = False           # this sample counts as hot: a reading at `hot` or over, the Hot flag, a heat line
         self.temp = None            # this sample's hottest battery reading
         self._events = []           # early-sign and heat lines not yet taken by take_events()
+        self.port = PortWatch()     # the USB-C port's own log: a charger seen on the CC line, no VBUS
 
     def _reset(self):
         self.hist, self.since, self.active = [], {}, []
@@ -467,6 +510,11 @@ class Rules:
         if self.unplug_t is not None and t - self.unplug_t > self.o["replug"]:
             self._reset()       # unplugged longer than a replug: restart everything
         if not p:
+            # The port sees a charger on the CC line but VBUS never came: unplugged to every other reading.
+            w = self.port.waiting(t)
+            if w is not None and w >= self.o["hold"] and (soc is None or soc < self.o["full"]):
+                self.active = ["no-power"]
+                return self.active
             # A short drop (a reseat, a charger swap, the ~30 s USB blackout after a QPH2 dropout) keeps the timers:
             # a replug into another charger that does not charge either should not wait its whole hold again
             # (one boot in a #2879 log: three replugs in 90 s, never 60 s in one piece).
@@ -537,7 +585,7 @@ class Announcer:
 
     def step(self, t, active, plugged_now, charging=False, soc=None):
         out = []
-        if plugged_now is False:
+        if plugged_now is False and "no-power" not in active:
             self.said_slow, self.severe_on = False, False
             return out
         severe = [a for a in SEVERE if a in active]
@@ -736,7 +784,8 @@ SPOKEN = {
 }
 # Lines with no bundled clip yet (no Kokoro run since they were added): the chime, the notification and, where one
 # works, a text-to-speech engine carry them. 'shutdown-held' answers a cancel the person just gave, so they are there.
-UNVOICED = ("shutdown-held",)
+UNVOICED = ("shutdown-held", "no-power")
+CLIP_FOR = {"no-power": "no-input"}    # said with the clip of a line that is true of it too
 VOICE_MODES = ("auto", "tts", "off")
 
 
@@ -864,7 +913,7 @@ def alert(kind, mode="auto", say_cmd=None, volume_floor=DEFAULTS["volume_floor"]
                     _run_quiet(["notify-send", "-a", "charge-watch", "-u", "normal" if calm else "critical",
                                 "Steam Frame: " + TITLES.get(kind, kind), msg + (f"\n{note}" if note else "")], 10)
             if mode in ("auto", "speech"):
-                speak(spoken or [kind], msg, say_cmd, voice)
+                speak(spoken or [CLIP_FOR.get(kind, kind)], msg, say_cmd, voice)
     except (OSError, subprocess.SubprocessError) as e:
         print(f"charge-watch: alert failed: {e}", file=sys.stderr)
 
@@ -1072,14 +1121,17 @@ def load_saved(path):
             elif "line" in e:
                 out.append((float(e.get("t", i)), e["line"]))
     keys = (HEADER, "QPH", "USB(", "FG INT", "CHG(", "TEMP")   # "QPH" keeps the QPH2 entry and exit lines too
-    return [x for x in out if any(k in x[1] for k in keys) or any(p.search(x[1]) for p in EVENTS.values())]
+    return [x for x in out if any(k in x[1] for k in keys) or any(p.search(x[1]) for p in EVENTS.values())
+            or TCPM_LINE.search(x[1])]
 
 
 class JournalFollower:
-    """`journalctl -f` for the daemon, read without blocking: lines() returns what arrived within `timeout` s."""
+    """`journalctl -f` for the daemon and the USB-C port's logger, this boot only (a line left from an earlier boot
+    must not count), read without blocking: lines() returns what arrived within `timeout` s."""
 
     def __init__(self):
-        self.p = subprocess.Popen(["journalctl", "-o", "json", "-t", DAEMON, "--no-pager", "-f", "-n", "12"],
+        self.p = subprocess.Popen(["journalctl", "-o", "json", "-b", "-t", DAEMON, "-t", TYPEC_LOGGER, "--no-pager",
+                                   "-f", "-n", "40"],
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
         self.buf = b""
 
@@ -1706,7 +1758,7 @@ class SleepNote:
 
 
 # ---------- collect: the raw logs a SteamOS developer asks for, in one archive (charge-watch collect) ----------
-# On #2879 a developer asked for the `typec-logger-wrapper.sh` and `deckard_charge_daemon` logs "for a couple minutes
+# On #2879 a commenter (not from Valve) asked for the `typec-logger-wrapper.sh` and `deckard_charge_daemon` logs "for a couple minutes
 # around when you connect" the charger, and whether the source offers PPS and at what voltages. `collect` saves
 # exactly that for a time window, plus the sysfs state and the PD source capabilities, scrubbed like a report.
 # No questions, no network, no model. Not yet run on a real headset (see the README).
@@ -1983,7 +2035,7 @@ def cmd_replay(a):
         o["startup_grace"] = 0           # a saved journal rarely starts at boot: no grace unless asked for
     rules, ann, guard = watchers(a, o)
     alerts, events, n, last = [], [], 0, None
-    for s in samples_from_lines(load_saved(a.file)):
+    for s in samples_from_lines(load_saved(a.file), port=rules.port):
         n += 1; last = s
         act = rules.step(s)
         events += rules.take_events()
@@ -2053,6 +2105,18 @@ def latest_daemon_sample():
 STALE = 120  # s: a daemon block older than this is not "now"
 
 
+def recent_port_lines(n=80):
+    """The USB-C port's last tcpm lines from this boot, as (t, line)."""
+    if not shutil.which("journalctl"):
+        return []
+    try:
+        r = subprocess.run(["journalctl", "-o", "json", "-b", "-t", TYPEC_LOGGER, "-n", str(n), "--no-pager"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [e for e in (_journal_entry(x) for x in r.stdout.splitlines()) if e and TCPM_LINE.search(e[1])]
+
+
 def cmd_status(a):
     cfg = load_config(a.config)
     o = settings(a, cfg)
@@ -2064,7 +2128,11 @@ def cmd_status(a):
     s = merge_sysfs(s, sysfs) if s else sysfs
     p = plugged(s)
     rules = Rules(hold=0, drain_hold=0, slow_hold=0)
-    act = rules.step(s) if p else []
+    for t, line in recent_port_lines():
+        rules.port.feed(t, line)
+    w = rules.port.waiting(s["t"])
+    no_power = not p and w is not None and w >= DEFAULTS["hold"]   # a plug-in this second is still negotiating
+    act = rules.step(s) if p or no_power else []
     r = {"source": s.get("src"), "sample": s, "plugged": bool(p), "verdict": act or ["ok"],
          "messages": [MESSAGES[k] for k in act], "note": note,
          "notes": [n for k in act for n in rules.notes(k, s)],
@@ -2074,7 +2142,7 @@ def cmd_status(a):
         print(json.dumps(r))
     else:
         print(f"{describe(s)}  [{s.get('src')}]" + (f"  ({note})" if note else ""))
-        print(("verdict: " + ", ".join(r["verdict"])) if p else "verdict: not plugged in")
+        print(("verdict: " + ", ".join(r["verdict"])) if p or act else "verdict: not plugged in")
         for m in r["messages"]:
             print("  " + m)
         if r["likely"]:
@@ -2218,6 +2286,9 @@ def cmd_run(a):
             check_cancel()
             done = []
             for t, line in jf.lines(timeout=5):
+                if TCPM_LINE.search(line):
+                    rules.port.feed(t, line)
+                    continue
                 s = bp.feed(t, line)
                 if s:
                     done.append(s)

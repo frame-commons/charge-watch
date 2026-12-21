@@ -1211,6 +1211,115 @@ class StartupGraceAndCancel(unittest.TestCase):
         self.assertIn("shutdown-held", cw.TITLES)
 
 
+T0 = 1_800_000_000.0
+# tcpm lines as SteamOS's typec-logger-wrapper.sh logs them (format from the kernel; times made up)
+CC_ON = ["[100.000001] CC1: 0 -> 0, CC2: 0 -> 5 [state TOGGLING, polarity 0, connected]",
+         "[100.000040] state change TOGGLING -> SNK_ATTACH_WAIT [rev3 NONE_AMS]",
+         "[100.000046] pending state change SNK_ATTACH_WAIT -> SNK_DEBOUNCED @ 200 ms [rev3 NONE_AMS]",
+         "[100.200070] state change SNK_ATTACH_WAIT -> SNK_DEBOUNCED [delayed 200 ms]"]
+VBUS_CAME = ["[100.200075] state change SNK_DEBOUNCED -> SNK_ATTACHED [rev3 NONE_AMS]", "[100.200100] VBUS on"]
+CC_OFF = ["[300.000001] CC1: 0 -> 0, CC2: 5 -> 0 [state SNK_DEBOUNCED, polarity 1, disconnected]",
+          "[300.020001] state change SNK_DEBOUNCED -> SNK_UNATTACHED [delayed 20 ms]"]
+UNPLUGGED = dict(online=0, usb_v=0.0, neg_v=0.0, cur=0.0, fg_cur=-1.1, stat="Not charging", soc=50)
+
+
+def replay_with_port(blocks, port_lines, **kw):
+    """Daemon blocks every 20 s from T0, plus tcpm lines at given offsets: [(seconds after T0, line), …]."""
+    rows = [json.loads(x) for x in fx.journal(blocks, fmt="lines").splitlines()]
+    rows += [{"t": T0 + dt, "line": line} for dt, line in port_lines]
+    rows.sort(key=lambda r: r["t"])
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+        f.write("\n".join(json.dumps(r) for r in rows) + "\n")
+    args = ["replay", f.name, "--json"] + sum(([f"--{k}", str(v)] for k, v in kw.items()), [])
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        cw.main(args)
+    os.unlink(f.name)
+    return json.loads(out.getvalue())
+
+
+class NoPower(unittest.TestCase):
+    """A charger the port sees on its CC line, but no VBUS: every other reading says unplugged."""
+
+    def test_charger_seen_but_no_vbus_warns_after_the_hold(self):
+        r = replay_with_port([UNPLUGGED] * 12, [(5, l) for l in CC_ON])
+        self.assertIn("no-power", kinds(r))
+        first = next(a for a in r["alerts"] if a["alert"] == "no-power")
+        self.assertGreaterEqual(first["t"] - T0, 65)          # held a whole minute after the CC attach
+
+    def test_a_normal_plug_in_says_nothing(self):
+        ok = dict(qph=1, cur=1.5, fg_cur=0.8, soc=50)
+        r = replay_with_port([ok] * 12, [(5, l) for l in CC_ON + VBUS_CAME])
+        self.assertNotIn("no-power", kinds(r))
+
+    def test_vbus_late_but_inside_the_hold_says_nothing(self):
+        lines = [(5, l) for l in CC_ON] + [(40, l) for l in VBUS_CAME]
+        r = replay_with_port([UNPLUGGED] * 3 + [dict(qph=1, cur=1.5, fg_cur=0.8, soc=50)] * 9, lines)
+        self.assertNotIn("no-power", kinds(r))
+
+    def test_unplugged_with_no_port_lines_says_nothing(self):
+        self.assertEqual(kinds(replay_with_port([UNPLUGGED] * 12, [])), [])
+
+    def test_a_pending_line_alone_does_not_arm_it(self):
+        r = replay_with_port([UNPLUGGED] * 12, [(5, CC_ON[2])])
+        self.assertEqual(kinds(r), [])
+        w = cw.PortWatch()
+        w.feed(0, CC_ON[2])                       # "pending state change … -> SNK_DEBOUNCED": not there yet
+        self.assertIsNone(w.waiting(100))
+
+    def test_unplugging_the_dead_charger_stops_it_quietly(self):
+        r = replay_with_port([UNPLUGGED] * 20, [(5, l) for l in CC_ON] + [(150, l) for l in CC_OFF])
+        k = kinds(r)
+        self.assertIn("no-power", k); self.assertNotIn("ok", k)
+        self.assertTrue(all(a["t"] - T0 < 150 for a in r["alerts"] if a["alert"] == "no-power"))
+
+    def test_repeats_like_the_other_severe_warnings(self):
+        r = replay_with_port([UNPLUGGED] * 20, [(5, l) for l in CC_ON], repeat=60)
+        self.assertGreaterEqual(kinds(r).count("no-power"), 3)
+
+    def test_full_battery_is_left_alone(self):
+        self.assertEqual(kinds(replay_with_port([dict(UNPLUGGED, soc=97)] * 12, [(5, l) for l in CC_ON])), [])
+
+    def test_port_watch(self):
+        w = cw.PortWatch()
+        self.assertIsNone(w.waiting(0))
+        for line in CC_ON:
+            w.feed(10, line)
+        w.feed(20, "[1.0] state change SNK_DEBOUNCED -> SNK_DEBOUNCED [rev3 NONE_AMS]")   # a CC bounce: keeps the start
+        self.assertEqual(w.waiting(70), 60)
+        w.feed(80, "[1.1] VBUS on")
+        self.assertIsNone(w.waiting(90))
+        for line in CC_ON:
+            w.feed(100, line)
+        w.feed(101, CC_OFF[0])
+        self.assertIsNone(w.waiting(200))
+
+    def test_port_lines_never_reach_the_block_parser(self):
+        pairs = [(T0, l) for l in CC_ON + VBUS_CAME]
+        self.assertEqual(list(cw.samples_from_lines(pairs)), [])
+
+    def test_spoken_with_the_no_input_clip(self):
+        self.assertIn(cw.CLIP_FOR["no-power"], cw.SPOKEN)
+        self.assertIn("no power", cw.SPOKEN[cw.CLIP_FOR["no-power"]].lower())
+        self.assertIn("no-power", cw.SEVERE); self.assertIn("no-power", cw.TITLES)
+
+    def test_status_says_no_power(self):
+        with tempfile.TemporaryDirectory() as d:
+            now = __import__("time").time()
+            rows = [json.dumps({"__REALTIME_TIMESTAMP": str(int((now - 300) * 1e6)), "MESSAGE": l}) for l in CC_ON]
+            src = os.path.join(d, "port.jsonl")
+            with open(src, "w") as f:
+                f.write("\n".join(rows) + "\n")
+            _stub(d, "journalctl", f'case "$*" in *typec-logger-wrapper.sh*) cat "{src}";; esac')
+            fx.sysfs(os.path.join(d, "ps"), soc=40, status="Discharging", online=0, volts=0, bat_ua=-900000)
+            out = io.StringIO()
+            with unittest.mock.patch.dict(os.environ, {"PATH": d + os.pathsep + os.environ["PATH"]}), \
+                    contextlib.redirect_stdout(out):
+                rc = cw.main(["status", "--json", "--sysfs", os.path.join(d, "ps"), "--config", "/nonexistent"])
+            r = json.loads(out.getvalue())
+            self.assertEqual(r["verdict"], ["no-power"]); self.assertEqual(rc, 1)
+
+
 class Settings(unittest.TestCase):
     def test_bad_config_values_fall_back(self):
         a = cw.argparse.Namespace()
