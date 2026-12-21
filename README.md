@@ -1,19 +1,33 @@
 # charge-watch
 
-**Warns you, loudly and repeatedly, when your Steam Frame is plugged in but not actually charging, and can shut
-it down before the battery goes flat.**
+**An alarm and a diagnostic for the Steam Frame charging bug. It does not fix the bug.** While the headset is on and
+awake, it warns you loudly when it is plugged in but not actually charging, and says why. It also bundles the
+charging logs for a bug report.
 
 Some Frames get stuck in a charger state where they take little or no power from the wall
 ([SteamOS #2879](https://github.com/ValveSoftware/SteamOS/issues/2879), "QPH2"). The headset then drains while
 plugged in, and several have died on their chargers. Steam shows a small yellow "!" on the battery icon, which is
-easy to miss inside a game. charge-watch sounds an alarm instead, says what's wrong, and keeps at it until it's fixed.
-It can also push the warning to your phone, and, as a last resort, power the headset off at a low battery level you
-choose. That alone is not safe: a Frame that runs completely flat may never charge again, and units left powered off
-on a stuck charger have drained too (#2879). Unplug it and use a charger that works.
+easy to miss inside a game. charge-watch sounds an alarm instead, says what's wrong, and repeats it until the headset
+is charging again. It can also push the warning to your phone. Only a fix from Valve, or a repair, cures the bug;
+what charge-watch buys you is the chance to notice in time to unplug and use a charger that works.
+
+**What it cannot see:**
+- **A headset that is asleep or powered off.** Charging is then up to the firmware, and nothing on the headset can
+  watch it. #2879 has units that died in exactly those states.
+- **A port that gets no power at all.** If the charger never brings up a voltage on the USB-C port, the headset
+  looks unplugged to charge-watch, and it stays quiet.
+- **A battery that is already nearly empty.** A warning at that point may come too late. Plug in well before the
+  battery is low.
+
+The optional auto-shutdown at a low battery level is a last resort, not protection: a Frame that runs completely flat
+may never charge again, and units left powered off on a stuck charger have drained too (#2879).
 
 > **Status: early, and looking for testers.** Tested on synthetic logs in the formats and line order quoted in #2879.
-> It has **not yet run on a headset**: ours died of this bug and is away for repair. Whether the notification shows
-> inside VR is untested; the alarm is the part to rely on. See [Testing it](#testing-it-please) for what to report.
+> Ours died of this bug and came back from repair. On 2026-12-15, on that working unit and a working charger,
+> `status`, `report --quick`, `collect` and `replay` ran as described here and the verdict was `ok`. It has not yet
+> seen a unit with the bug, and its auto-shutdown has never powered off a real headset. Whether the notification
+> shows inside VR is untested; the alarm is the part to rely on. See [Testing it](#testing-it-please) for what to
+> report.
 
 ## Install (on the headset, in desktop mode or over ssh)
 
@@ -86,7 +100,7 @@ While the service runs, it also notes each time the headset was asleep and what 
 
 ## Reporting to SteamOS #2879: `charge-watch collect`
 
-On [#2879](https://github.com/ValveSoftware/SteamOS/issues/2879#issuecomment-7174921489) a developer asked for the
+On [#2879](https://github.com/ValveSoftware/SteamOS/issues/2879#issuecomment-7174921489) a commenter (not from Valve) asked for the
 `typec-logger-wrapper.sh` and `deckard_charge_daemon` logs for a couple of minutes around plugging in the charger,
 and whether the charger offers USB PD PPS and at what voltages. `collect` saves exactly that, with no questions:
 
@@ -108,9 +122,9 @@ the charger plugged in until then.
 To have one made automatically when a not-charging warning fires (at most once an hour), set
 `"collect_on_alert": true` in `config.json`. It is off by default because each one is a new file in your home folder.
 
-**Not yet run on a real headset** (ours is away for repair). It is tested on fixture logs and fake sysfs trees,
-and the log names come from logs posted on #2879. If the archive comes out empty or wrong on your headset, please
-open an issue.
+Run on our own headset on 2026-12-15: the archive held the charge daemon's, the USB-C logger's and the kernel's
+lines, with the user and host names removed. It is also tested on fixture logs and fake sysfs trees, and the log
+names come from logs posted on #2879. If the archive comes out empty or wrong on your headset, please open an issue.
 
 ## Settings
 
@@ -276,7 +290,8 @@ whether to share it.
 
 ## Testing it, please
 
-Ours is away for repair, so this needs people with a headset. Any of these help; post what you find as an
+Ours is back from repair and charges normally, so it cannot show the bug: this needs people with a headset,
+especially one that has it. Any of these help; post what you find as an
 [issue](https://github.com/frame-commons/charge-watch/issues):
 
 1. **On a charger that works:** `charge-watch status`. Paste the output, along with your `grep BUILD_ID /etc/os-release`
