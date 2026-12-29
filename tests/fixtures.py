@@ -178,6 +178,7 @@ def hostile_journal():
     kernel = [e(100 + i, None, msg) for i, msg in enumerate((
         "tcpm tcpm-source-psy-0: VBUS on",
         "pm8550b-charger: QPH2 entered",
+        f"pm8550b-charger on {p['host']}: PON  USB  LT 0x0a (RT 0x01): USB OV, input missing poller {p['mac']}",
         f"power_supply steam-controller-{p['controller_serial']}-battery: driver failed to report `capacity' property",
         f"hid-generic 0005:004C:026C.0007: battery strength for [{p['keyboard']}] on {p['mac']}",
         f"Bluetooth: hci0: battery level from {p['mac_bare']}",

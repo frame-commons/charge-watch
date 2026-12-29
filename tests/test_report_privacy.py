@@ -233,7 +233,7 @@ class ReportPrivacy(unittest.TestCase):
     def test_hostile_collect(self):
         self.hostile()
         files = self.bundle()
-        self.assertEqual(len(files), 7)
+        self.assertEqual(len(files), 8)
         for fn, body in files.items():
             self.clean(fn + "\n" + body, f"collect {fn}")
         text = "".join(files.values())

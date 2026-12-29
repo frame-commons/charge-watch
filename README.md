@@ -64,6 +64,10 @@ The file has:
   the charger offered, what the headset asked for, VBUS and the cable state) from this boot, plus the kernel's
   USB-C/charger lines. The negotiation lines are only recorded, not used for the result yet: we have no logs from a
   failing unit to say what they look like then.
+- **Charger faults latched at start-up**: what the charger chip had latched when the kernel started, for up to the last
+  20 boots that logged it, and how many boots showed each fault. Boots are numbered, not dated. Shown as data, never
+  used for the result: a headset that charges normally logs `input missing poller` and `CFLY hard fault` too. Older
+  kernels do not log these lines, and the report says so.
 
 It runs no AI and sends nothing anywhere. To share it, open a
 [charging report](https://github.com/frame-commons/charge-watch/issues/new?template=charging-report.yml) and drag
@@ -113,6 +117,7 @@ charge-watch collect --minutes 10    # a longer window
 
 It prints the path of one `~/charge-watch-logs-<UTC time>.tar.gz` holding: `journal.txt` (the charge daemon and the
 USB-C/PD negotiation log, interleaved in time order), `kernel.txt` (the kernel's USB-C and charger lines),
+`boot-faults.txt` (charger faults latched at start-up, last 20 boots that have them, numbered, not dated),
 `pd.txt` (every PD capability the charger offers, PPS ranges included, and the agreed contract), `sysfs.txt`
 (power_supply, typec, usb_power_delivery, `/run/deckardcharger`), `system.txt` (SteamOS version, build, kernel) and
 `events.txt` (charge-watch's own warnings in the window). It is scrubbed exactly like a report

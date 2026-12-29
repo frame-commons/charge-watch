@@ -1666,6 +1666,9 @@ def run_report(root="/", ask=input, say=print, guided=True, sleep_test=None, cha
     text += journal_lines(["-b", "-t", DAEMON, "-t", TYPEC_LOGGER], n=LOG_LINES, scrub=scrub, tag=True)
     text += ["", "== Kernel log, USB-C and charger lines, this boot (last 150) =="]
     text += journal_lines(["-k", "-b"], KERNEL_LINES, n=150, scrub=scrub, deny=OTHER_DEVICE)
+    # Apart from the 150 lines above: these come at the very start of a boot, the first to fall off the end.
+    text += ["", "== Charger faults latched at start-up (kernel log, last 20 boots that have them) =="]
+    text += boot_latches(scrub)
     ev = []
     try:
         with open(os.path.join(STATE_DIR, "events.jsonl")) as fh:
@@ -1797,6 +1800,46 @@ def journal_window(idents, t0, t1, scrub, kernel=False, pattern=None, deny=None)
     return (out or ["(nothing in this window)"]) + ([_left_out(dropped)] if dropped else [])
 
 
+# The charger faults the PM8550B driver finds latched at start-up, which kernels since late October 2026 log once per
+# boot ('PON  BUCK LT 0x03 (RT 0x01): soft start not done, CFLY hard fault'; HunterWare, SteamOS #2879). LT = latched
+# since the last reset, RT = right now.
+BOOT_LATCH = re.compile(r"\bPON\s+([A-Z]+)\s+LT\s+0x[0-9a-f]+\s+\(RT\s+0x[0-9a-f]+\):\s*(.*)", re.I)
+BOOT_LATCH_NOTE = ("Shown only, never a verdict: a headset that charges normally logs 'input missing poller' and "
+                   "'CFLY hard fault' too.")
+
+
+def boot_latches(scrub, boots=20):
+    """What the charger had latched at each start-up the journal still holds, oldest first, then how many boots showed
+    each flag. Boots are numbered, not dated: when someone uses their headset is nobody's business."""
+    try:
+        r = subprocess.run(["journalctl", "--no-pager", "-q", "-o", "json", "_TRANSPORT=kernel", "-g", "PON +[A-Z]+ +LT"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ["(journal not readable)"]
+    seen = {}
+    for raw in r.stdout.splitlines():
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            continue
+        m = BOOT_LATCH.search(message_text(e.get("MESSAGE")) or "")
+        if m:
+            seen.setdefault(e.get("_BOOT_ID"), []).append((scrub(m.group(0).strip()), m.group(2)))
+    if not seen:
+        if r.returncode != 0 and r.stderr.strip():
+            return [f"(journalctl failed: {scrub(r.stderr.strip())[:300]})"]
+        return ["(none found: this kernel does not log them, or the journal no longer holds the start of a boot)"]
+    kept = list(seen.values())[-boots:]
+    out, count = [], {}
+    for i, rows in enumerate(kept, 1):
+        out += [f"boot {i} of {len(kept)}:"] + [f"  {text}" for text, _ in rows]
+        for flag in {x.strip() for _, flags in rows for x in flags.split(",")} - {"", "none"}:
+            count[flag] = count.get(flag, 0) + 1
+    out += ["", f"Latched, in how many of these {len(kept)} boots:"]
+    out += [f"  {scrub(k)}: {n}" for k, n in sorted(count.items(), key=lambda x: (-x[1], x[0]))] or ["  (nothing)"]
+    return out + [BOOT_LATCH_NOTE]
+
+
 def pd_caps(snap):
     """Every PD capability object in a snapshot, labelled: [(pd, side, name, kind, text)]. PPS = programmable_supply."""
     objs = {}
@@ -1868,6 +1911,8 @@ def collect_bundle(root="/", minutes=5, around=None, out_dir=None, now=None, sta
         "journal.txt   the charge daemon (deckard_charge_daemon) and USB-C/PD negotiation (typec-logger-wrapper.sh)",
         "              lines in that window, in order",
         "kernel.txt    kernel USB-C, PD and charger lines in that window",
+        "boot-faults.txt  charger faults the kernel found latched at each start-up, the last 20 boots that have them,",
+        "              whatever the window; boots are numbered, not dated",
         "pd.txt        the PD capabilities the charger offers (PPS ranges included) and the agreed contract, now",
         "sysfs.txt     power_supply, typec, usb_power_delivery, /run/deckardcharger and charger ADC values, now",
         "system.txt    SteamOS version, build and kernel",
@@ -1882,6 +1927,7 @@ def collect_bundle(root="/", minutes=5, around=None, out_dir=None, now=None, sta
     files["journal.txt"] = "\n".join(journal_window(COLLECT_TAGS, t0, t1, scrub)) + "\n"
     files["kernel.txt"] = "\n".join(journal_window((), t0, t1, scrub, kernel=True, pattern=KERNEL_LINES,
                                                     deny=OTHER_DEVICE)) + "\n"
+    files["boot-faults.txt"] = "\n".join(boot_latches(scrub)) + "\n"
     pd = [f"Now: {short(f)}", "",
           f"Agreed contract: {f['contract_v']:g} V" if f["contract_v"] else "Agreed contract: none read "
           "(/run/deckardcharger/typec_contract)",

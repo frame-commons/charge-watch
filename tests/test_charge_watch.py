@@ -1694,6 +1694,59 @@ class ReportsTable(unittest.TestCase):
             self.assertEqual(rt.main(["check"]), 1)
 
 
+class BootLatches(unittest.TestCase):
+    """Charger faults the kernel logs as latched at start-up (HunterWare, #2879): shown, counted, never judged."""
+    DEV = "qcom,pm8550b-charger c400000.spmi:pmic@7:charger@2600: "
+    # The failing unit's lines as quoted on #2879, and two boots of a unit that charges normally in QPH2 (same build).
+    FAILING = ("PON  CHG  LT 0x8d (RT 0x04): buck not OK", "PON  USB  LT 0x0a (RT 0x01): USB OV, input missing poller",
+               "PON  BUCK LT 0x03 (RT 0x01): soft start not done, CFLY hard fault")
+    WORKING_1 = ("PON  CHG  LT 0x8f (RT 0x04): none", "PON  USB  LT 0x09 (RT 0x01): USB UV, input missing poller",
+                 "PON  BUCK LT 0x01 (RT 0x01): soft start not done", "PON  TEMP LT 0x00 (RT 0x00): none")
+    WORKING_2 = ("PON  CHG  LT 0x8d (RT 0x04): buck not OK", "PON  USB  LT 0x02 (RT 0x01): USB OV",
+                 "PON  BUCK LT 0x03 (RT 0x01): soft start not done, CFLY hard fault")
+
+    def latches(self, *boots, rc=0, err="", **kw):
+        rows = [{"__REALTIME_TIMESTAMP": str(1_800_000_000_000_000 + i), "_BOOT_ID": f"b00t{i}", "MESSAGE": m}
+                for i, b in enumerate(boots) for m in b]
+        got = unittest.mock.Mock(stdout="".join(json.dumps(r) + "\n" for r in rows), stderr=err, returncode=rc)
+        with unittest.mock.patch.object(cw.subprocess, "run", return_value=got):
+            return cw.boot_latches(cw.scrubber(), **kw)
+
+    def full(self, lines):
+        return [self.DEV + x for x in lines]
+
+    def test_failing_units_lines_are_kept_whole(self):
+        out = self.latches(self.full(self.FAILING))
+        self.assertEqual(out[:4], ["boot 1 of 1:"] + ["  " + x for x in self.FAILING])
+        self.assertIn("  CFLY hard fault: 1", out)
+
+    def test_working_units_faults_are_counted_per_boot_and_not_judged(self):
+        out = self.latches(self.full(self.WORKING_1), self.full(self.WORKING_2))
+        self.assertIn("  soft start not done: 2", out)
+        self.assertIn("  input missing poller: 1", out)
+        self.assertIn("  CFLY hard fault: 1", out)
+        self.assertFalse([x for x in out if x.strip().startswith("none:")])
+        self.assertEqual(out[-1], cw.BOOT_LATCH_NOTE)
+
+    def test_no_date_time_or_boot_id(self):
+        text = "\n".join(self.latches(self.full(self.WORKING_1), self.full(self.WORKING_2)))
+        self.assertNotIn("b00t", text)
+        self.assertNotRegex(text, r"\d\d:\d\d|\d\d-\d\d")
+
+    def test_only_the_last_boots(self):
+        out = self.latches(*[self.full(self.WORKING_1)] * 5, boots=2)
+        self.assertEqual([x for x in out if x.startswith("boot ")], ["boot 1 of 2:", "boot 2 of 2:"])
+
+    def test_a_kernel_that_does_not_log_them(self):
+        for lines in ((), (self.DEV + "QPH2 entered",)):
+            out = self.latches(lines, rc=1)
+            self.assertEqual(len(out), 1)
+            self.assertIn("none found", out[0])
+
+    def test_a_journalctl_that_fails_says_so(self):
+        self.assertIn("journalctl failed", self.latches((), rc=1, err="Compiled without pattern matching support")[0])
+
+
 class Collect(unittest.TestCase):
     """charge-watch collect: a stub journalctl that honours -t, _TRANSPORT=kernel and records its arguments."""
 
@@ -1751,7 +1804,7 @@ case "$*" in *_TRANSPORT=kernel*) cat {self.d}/kernel.json;; *-t\\ deckard_charg
 
     def test_bundle_holds_both_logs_pd_caps_and_sysfs_scrubbed(self):
         path, members, files, _ = self.bundle()
-        self.assertEqual(sorted(files), ["README.txt", "events.txt", "journal.txt", "kernel.txt", "pd.txt",
+        self.assertEqual(sorted(files), ["README.txt", "boot-faults.txt", "events.txt", "journal.txt", "kernel.txt", "pd.txt",
                                          "sysfs.txt", "system.txt"])
         top = {m.name.split("/")[0] for m in members}
         self.assertEqual(top, {os.path.basename(path)[:-len(".tar.gz")]})
@@ -1770,6 +1823,7 @@ case "$*" in *_TRANSPORT=kernel*) cat {self.d}/kernel.json;; *-t\\ deckard_charg
         self.assertNotIn("ABC123SERIAL", blob)
         self.assertIn("tcpm: VBUS on", files["kernel.txt"])
         self.assertNotIn("wifi", files["kernel.txt"])
+        self.assertIn("none found", files["boot-faults.txt"])
         pd = files["pd.txt"]
         self.assertIn("PPS offered: yes, 3.3-21 V, up to 5 A (PPS)", pd)
         self.assertIn("pd0 source 4:fixed_supply: 20 V, up to 5 A", pd)
