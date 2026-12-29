@@ -359,7 +359,7 @@ def merge_sysfs(s, sysfs):
 
 # ---------- rules ----------
 
-DEFAULTS = {"drop": 2, "window": 600, "hold": 60, "drain_hold": 90, "slow_hold": 120, "repeat": 60,
+DEFAULTS = {"drop": 2, "window": 600, "hold": 60, "weak_hold": 19, "drain_hold": 90, "slow_hold": 120, "repeat": 60,
             "repeat_low": 30, "low": 15, "hot": 42.0, "full": 95, "replug": 45, "heat_window": 600,
             "volume_floor": 0.8, "beeps": 3, "push_repeat": 600,
             "shutdown_at": None, "shutdown_hold": 60, "countdown": 60, "startup_grace": 300, "voice": "auto"}
@@ -405,7 +405,9 @@ def plugged(s):
     """True / False, or None when this sample does not say (a partial block)."""
     if "usb_online" in s:
         if s.get("src") == "daemon":
-            return s["usb_online"] == 1 and (s.get("usb_v") or 0) >= 4.5
+            # Real current coming in is a charger, however low its voltage: a weak 5 V one sags to about
+            # 4.3 V under load, and counting that as unplugged kept every warning quiet while the battery ran down.
+            return s["usb_online"] == 1 and ((s.get("usb_v") or 0) >= 4.5 or (s.get("usb_cur") or 0) >= 0.10)
         return s["usb_online"] == 1
     if "usb_online_sysfs" in s:
         return s["usb_online_sysfs"] == 1
@@ -563,6 +565,12 @@ class Rules:
             (s.get("chg_stat") or s.get("bat_status")) not in ("Charging", "Full")
         if self._held("hot", guard and heat and paused and not stuck and not noin and not low_in_ok, t, self.o["hold"]):
             active.append("hot")
+        # Real current comes in and the battery still goes down: the charger is too weak, and there is no mode switch to
+        # wait out, so say it at the second reading in a row (the daemon logs one every 20 s; 19 allows for jitter).
+        # With little or no input the longer hold stays, so 'stuck' and 'no-input' speak first.
+        weak = losing and not stuck and not noin and usb_cur is not None and usb_cur >= 0.30
+        if self._held("weak", guard and weak, t, self.o["weak_hold"]) and not active:
+            active.append("cant-keep-up")
         if self._held("losing", guard and losing, t, self.o["drain_hold"]) and not active:
             active.append("cant-keep-up" if usb_cur is not None and usb_cur >= 0.30 else "discharge")
         dropped = bool(self.hist) and soc is not None and max(h[1] for h in self.hist) - soc >= self.o["drop"]
@@ -2173,7 +2181,7 @@ def cmd_status(a):
         s = None
     s = merge_sysfs(s, sysfs) if s else sysfs
     p = plugged(s)
-    rules = Rules(hold=0, drain_hold=0, slow_hold=0)
+    rules = Rules(hold=0, weak_hold=0, drain_hold=0, slow_hold=0)
     for t, line in recent_port_lines():
         rules.port.feed(t, line)
     w = rules.port.waiting(s["t"])

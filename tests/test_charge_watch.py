@@ -416,6 +416,35 @@ class Rules(unittest.TestCase):
                               "usb_cur": 1.2, "qph": 1, "soc": 60, "fg_cur": -0.7})
         self.assertEqual(act, ["cant-keep-up"])
 
+    def _weak(self, *readings, soc=60):
+        """The warnings active after each (seconds, input A, battery A) reading."""
+        rules = cw.Rules()
+        return [rules.step({"t": 1000 + t, "src": "daemon", "usb_online": 1, "usb_v": 14.7, "usb_neg_v": 15.0,
+                            "usb_cur": usb, "qph": 1, "soc": soc, "fg_cur": bat}) for t, usb, bat in readings]
+
+    def test_a_weak_charger_is_said_at_the_second_reading_at_any_level(self):
+        for soc in (94, 60, 10):
+            self.assertEqual(self._weak((0, 1.2, -0.7), (19.98, 1.2, -0.7), soc=soc), [[], ["cant-keep-up"]])
+
+    def test_a_charger_sagging_under_4_5_volts_is_still_plugged_in(self):
+        # A 5 V / 2 A charger under load on a working headset: 4.3 V, 1.49 A in, the battery still losing 0.7 A.
+        s = {"src": "daemon", "usb_online": 1, "usb_v": 4.3, "usb_neg_v": 5.0, "usb_cur": 1.49, "chg_stat": "Charging",
+             "qph": 1, "soc": 27, "fg_cur": -0.7}
+        rules = cw.Rules()
+        self.assertEqual([rules.step({**s, "t": 1000 + 20 * i}) for i in range(2)], [[], ["cant-keep-up"]])
+        self.assertFalse(cw.plugged({**s, "usb_v": 1.5, "usb_cur": -0.02}))      # a dropout: no voltage, no current
+        self.assertFalse(cw.plugged({**s, "usb_online": 0}))
+
+    def test_one_dip_or_a_burst_of_readings_is_not_a_weak_charger(self):
+        self.assertEqual(self._weak((0, 1.2, -0.7), (20, 1.2, 0.5), (40, 1.2, -0.7)), [[], [], []])
+        self.assertEqual(self._weak((0, 1.2, -2.4), (0.5, 1.2, -2.4), (1, 1.2, -2.4)), [[], [], []])
+
+    def test_no_input_keeps_its_longer_hold_and_its_own_name(self):
+        got = self._weak(*[(20 * i, 0.0, -0.9) for i in range(4)])
+        self.assertEqual(got, [[], [], [], ["no-input"]])
+        # a dip to 0 A while the charger changes mode does not count towards the weak-charger time
+        self.assertEqual(self._weak((0, 0.0, -0.9), (20, 0.0, -0.9), (40, 1.2, -0.3), (60, 1.2, 0.8)), [[]] * 4)
+
 
 class RegisterTraces2879(unittest.TestCase):
     """Charger register traces posted on #2879 (2026-12-03): a working replacement unit charging normally in QPH2,
