@@ -100,6 +100,29 @@ class Rules(unittest.TestCase):
         blocks = [dict(qph=1, cur=0.4, soc=s) for s in (60, 60, 59, 59) + (58,) * 8]
         self.assertIn("draining", kinds(replay(blocks, drop=2)))
 
+    def _drained(self, *after, bat=-0.7):
+        """A battery that lost 3 points in 3 minutes on a weak charger, then `after`: (battery A, %) or None = unplugged."""
+        rules, out = cw.Rules(), []
+        for i, x in enumerate([(bat, 60 - i // 3) for i in range(10)] + list(after)):
+            s = {"t": 1000 + 20 * i, "src": "daemon", "usb_online": 1, "usb_v": 14.7, "usb_neg_v": 15.0, "usb_cur": 1.2, "qph": 1}
+            s.update({"usb_online": 0, "usb_v": 0.0, "usb_cur": 0.0} if x is None else {"fg_cur": x[0], "soc": x[1]})
+            out.append(list(rules.step(s)))
+        return out[9], out[10:]
+
+    def test_a_better_charger_ends_the_warning_at_once(self):
+        self.assertEqual(self._drained(None, *[(1.5, 57)] * 10), (["cant-keep-up"], [[]] * 11))
+        self.assertEqual(self._drained(*[(1.5, 57)] * 10), (["cant-keep-up"], [[]] * 10))     # the game was closed
+
+    def test_draining_ends_at_the_second_charging_reading(self):
+        # -0.05 A is under the gauge rule, so only the backstop speaks here
+        low = (-0.05, 57)
+        _, after = self._drained(low, low, (0.5, 57), low, (0.5, 57), (0.5, 57), (0.5, 57), bat=-0.05)
+        self.assertEqual(after, [[]] + [["draining"]] * 4 + [[], []])
+
+    def test_draining_still_catches_a_gauge_that_says_charging(self):
+        _, after = self._drained(*[(0.5, 57 - i // 3) for i in range(9)])
+        self.assertEqual(after[0], []); self.assertEqual(after[-1], ["draining"])
+
     def test_real_order_stuck_case_from_2879_fires(self):
         """The reviewer's case: 40 blocks in the real order, QPH(2), -0.02 A in, the gauge at -1.03 A, 74 -> 70 %."""
         blocks = [dict(qph=2, cur=-0.02, fg_cur=-1.03, soc=74 - i // 10, stat="Not charging") for i in range(40)]

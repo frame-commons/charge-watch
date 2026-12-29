@@ -456,6 +456,7 @@ class Rules:
         self.o = {**DEFAULTS, **{k: v for k, v in kw.items() if v is not None}}
         self.hist, self.since, self.active = [], {}, []
         self.qph2_dropped = False   # this plug-in, input fell to ~0 A on entering QPH2 and has not come back
+        self.chg_t = None           # when the current stretch of charging readings began
         self.unplug_t = None        # when the current unplugged stretch began
         self.heat_t = None          # the last time the daemon said heat limits charging
         self.early = []             # this plug-in's early signs of the input collapsing: [(t, line)]
@@ -466,7 +467,7 @@ class Rules:
 
     def _reset(self):
         self.hist, self.since, self.active = [], {}, []
-        self.qph2_dropped, self.early = False, []
+        self.qph2_dropped, self.early, self.chg_t = False, [], None
 
     def take_events(self):
         """Early-sign and heat lines seen since the last call, as event dicts for events.jsonl."""
@@ -522,7 +523,7 @@ class Rules:
             # (one boot in a #2879 log: three replugs in 90 s, never 60 s in one piece).
             if self.unplug_t is None:
                 self.unplug_t = t
-            self.active = []
+            self.active, self.chg_t = [], None
             return []
         self.unplug_t = None
         if soc is not None:
@@ -574,7 +575,17 @@ class Rules:
         if self._held("losing", guard and losing, t, self.o["drain_hold"]) and not active:
             active.append("cant-keep-up" if usb_cur is not None and usb_cur >= 0.30 else "discharge")
         dropped = bool(self.hist) and soc is not None and max(h[1] for h in self.hist) - soc >= self.o["drop"]
-        if self._held("draining", guard and dropped, t, self.o["drain_hold"]) and not active:
+        # Once the battery charges (a better charger, a game closed) what it lost before is history: only a drop since
+        # then counts, for a gauge that says charging while the % falls. One such reading does not end a warning.
+        if not charging_now(s):
+            self.chg_t = None
+        elif self.chg_t is None:
+            self.chg_t = t
+        since = [h[1] for h in self.hist if self.chg_t is not None and h[0] >= self.chg_t]
+        over = dropped and bool(since) and max(since) - soc < self.o["drop"]
+        if over and "draining" in self.active and t - self.chg_t < self.o["weak_hold"]:
+            over = False
+        if self._held("draining", guard and dropped, t, self.o["drain_hold"]) and not over and not active:
             active.append("draining")
         v = s.get("usb_neg_v")
         if self._held("slow", guard and v is not None and v <= 5.5, t, self.o["slow_hold"]):
