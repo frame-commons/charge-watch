@@ -13,7 +13,7 @@ before you share it.
 | Part of the report | Read from | What it holds | How it is treated |
 |---|---|---|---|
 | Header | the clock | the date and time of the test, to the minute, in UTC | as is |
-| Result, "What it saw", sleep test | computed | yes/no and numbers: volts, amps, battery %, mAh, minutes | numbers only |
+| Result, "What it saw", sleep test | computed | yes/no and numbers: volts, amps, battery %, mAh, minutes; two charger fault names if this start-up latched them | numbers and fixed words only |
 | For Valve support | computed, plus your charger answer | SteamOS name and build, your charger text, the voltages the charger offers | charger text is scrubbed |
 | System | `/etc/os-release`, the kernel release | SteamOS name, version, build; kernel version. The same on every headset with that build. The hostname is not read | as is |
 | Charger and cable | what you typed, or `--charger` | free text | scrubbed |

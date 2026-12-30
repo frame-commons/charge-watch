@@ -23,8 +23,7 @@ Sources, best first (field names from SteamOS issue #2879):
      (Input OK / IMP Trigger / QPH2), whether a USB supply is online, and /run/deckardcharger/typec_contract.
      The fuel gauge is what counts: the charger chip's own status is not reliable while it is stuck.
 
-Warnings. Each must last its whole hold time, and none fires at 95 % or above or while the battery is hot
-(it pauses charging on purpose when hot):
+Warnings. Each must last its whole hold time, and none fires at 95 % or above:
   stuck         charger in QPH2 with no input (Input OK 0 + IMP Trigger 1 or QPH2 1, or QPH(2) / "QPH2 Entered" /
                 "Entering QPH2" / "Sel: 1->2" with < 0.10 A in): the #2879 bug. "Exiting QPH2" right after entry
                 cancels the entry. Once input fell to ~0 A on entry, no input after "QPH2 Timeout, Exiting" (the
@@ -41,6 +40,9 @@ Warnings. Each must last its whole hold time, and none fires at 95 % or above or
   discharge     the gauge shows the battery losing charge while plugged in, cause unknown
   draining      backstop: the battery % fell by >= --drop points within --window while plugged in
   slow          5 V only (said once per plug-in; it may still charge, slowly)
+  sourcing      not an alarm: the headset powers what is plugged in (said once per attach, calmly)
+Once a reseat or charger swap has not helped and the input is still ~0 A, the warning gives the next step instead of
+"reseat": a plain 5 V source, then unplug and power off. None of this fixes the bug; on our own unit nothing did.
 
 Alerts are loud on purpose: an alarm played --beeps times, with the volume raised to at least --volume-floor (and
 unmuted) for the alarm, then put back. Severe warnings repeat every --repeat s, every --repeat-low s at 15 % or
@@ -195,27 +197,41 @@ class BlockParser:
 # is there (in our own 41 plug-ins, within a millisecond). Since Linux's tcpm stopped resetting the port there, a
 # charger whose VBUS never arrives leaves it waiting in SNK_DEBOUNCED with nothing more logged: the cable is seen,
 # no power is, and the power supply stays offline, so every other rule reads the headset as unplugged.
-TCPM_LINE = re.compile(r"(?<!pending )state change \w+ -> \w+|\bVBUS (?:on|off)\b|\[state \w+, polarity")
+TCPM_LINE = re.compile(r"(?<!pending )state change \w+ -> \w+|\bVBUS (?:on|off)\b|\[state \w+, polarity|"
+                       r"\bAlternate mode \d+: SVID")
 TCPM_STATE = re.compile(r"(?<!pending )state change \w+ -> (\w+)")
 
 
 class PortWatch:
-    """Reads the tcpm lines; waiting(t) is how long a charger has been seen on the CC line with no VBUS, or None."""
+    """Reads the tcpm lines; waiting(t) is how long a charger has been seen on the CC line with no VBUS, or None.
+    src_since: the headset itself powers what is plugged in (SRC_ATTACHED), the wrong way round for a power bank."""
 
     def __init__(self):
         self.since = None
+        self.src_since = None # since when the port has been a power source, for whatever is plugged in
+        self.src_mode = False # that something named an alternate mode (a display adapter): an accessory, for sure
+        self.seen = False     # any state line at all: without one, sysfs has to say who powers whom
+        self.plugins = 0      # how many times something with a charger's CC pull-up was plugged in
 
     def feed(self, t, line):
         m = TCPM_STATE.search(line)
         if m:
-            st = m.group(1)
+            st, self.seen = m.group(1), True
+            if st in ("SRC_ATTACHED", "SRC_READY"):
+                if self.src_since is None:
+                    self.src_since, self.src_mode = t, False
+            elif st.startswith("SNK_") or "UNATTACHED" in st or st in ("TOGGLING", "PORT_RESET", "INVALID_STATE"):
+                self.src_since = None
             if st == "SNK_DEBOUNCED":
                 if self.since is None:
                     self.since = t
+                    self.plugins += 1
             else:                         # attached (VBUS came), unattached, reset, a role swap: not waiting
                 self.since = None
         elif re.search(r"\bVBUS on\b", line) or (re.search(r"\[state \w+, polarity", line) and "disconnected]" in line):
             self.since = None
+        elif "Alternate mode" in line:
+            self.src_mode = True
 
     def waiting(self, t):
         return None if self.since is None else max(0.0, t - self.since)
@@ -329,6 +345,8 @@ def read_sysfs(root="/sys/class/power_supply", run_dir="/run/deckardcharger", ty
         s["bat_status"] = _read(os.path.join(d, "status"))
         s["bat_cur"] = _num(_read(os.path.join(d, "current_now")), 1e6)
         s["bat_temp"] = _num(_read(os.path.join(d, "temp")), 10)
+        s["bat_avg"] = _num(_read(os.path.join(d, "current_avg")), 1e6)       # the gauge's own running average
+        s["charge_mah"] = _num(_read(os.path.join(d, "charge_now")), 1e3)
     aicl = _num(_read(os.path.join(root, CHARGER, "aicl_state")))   # None when missing or unreadable
     if aicl is not None:
         s["aicl_state"] = int(aicl)
@@ -337,19 +355,31 @@ def read_sysfs(root="/sys/class/power_supply", run_dir="/run/deckardcharger", ty
             s["chg_online"] = int(on)
     if _read(os.path.join(run_dir, "ac_status")) == "Connected":
         online = True
+    typec = typec or os.path.join(os.path.dirname(os.path.abspath(root)), "typec")
+    if typec_sourcing(typec):
+        s["sourcing"] = 1
     m = re.search(r"Voltage=(\d+)mV", _read(os.path.join(run_dir, "typec_contract")) or "")
-    if m:
+    if m and not s.get("sourcing"):
         s["usb_neg_v"] = int(m.group(1)) / 1000
-        typec = typec or os.path.join(os.path.dirname(os.path.abspath(root)), "typec")
         if s["usb_neg_v"] >= 4.5 and glob.glob(os.path.join(typec, "port*-partner")):
             online = True     # the partner exists only while something is attached, so a stale contract can't count
     s["usb_online"] = 1 if online else 0
     return s
 
 
+def typec_sourcing(typec):
+    """sysfs: something is attached, the port's power role is source, and it is no alternate-mode accessory."""
+    for partner in glob.glob(os.path.join(typec, "port*-partner")):
+        port = partner[:-len("-partner")]
+        if "[source]" in (_read(os.path.join(port, "power_role")) or "") and \
+                not glob.glob(os.path.join(partner, os.path.basename(partner) + ".*")):
+            return True
+    return False
+
+
 def merge_sysfs(s, sysfs):
     """Add the fuel gauge, temperature and charger-chip detail to a daemon block."""
-    for k in ("bat_status", "bat_cur", "bat_temp", "detail", "aicl_state", "chg_online"):
+    for k in ("bat_status", "bat_cur", "bat_avg", "charge_mah", "bat_temp", "detail", "aicl_state", "chg_online", "sourcing"):
         if sysfs.get(k) is not None:
             s.setdefault(k, sysfs[k])
     if "usb_online" not in s and "usb_online" in sysfs:
@@ -360,7 +390,7 @@ def merge_sysfs(s, sysfs):
 # ---------- rules ----------
 
 DEFAULTS = {"drop": 2, "window": 600, "hold": 60, "weak_hold": 19, "drain_hold": 90, "slow_hold": 120, "repeat": 60,
-            "repeat_low": 30, "low": 15, "hot": 42.0, "full": 95, "replug": 45, "heat_window": 600,
+            "repeat_low": 30, "low": 15, "episode": 1800, "real_input": 30, "load_window": 180, "source_hold": 10, "hot": 42.0, "full": 95, "replug": 45, "heat_window": 600,
             "volume_floor": 0.8, "beeps": 3, "push_repeat": 600,
             "shutdown_at": None, "shutdown_hold": 60, "countdown": 60, "startup_grace": 300, "voice": "auto"}
 
@@ -378,6 +408,14 @@ MESSAGES = {
     "hot": "Charging paused: the battery is too hot. Let the headset cool. Take it off your face, and out of the sun. "
            "This is heat, not the charger bug.",
     "slow": "Slow charger. Only five volts. The headset may not keep up while in use.",
+    # Said in place of the warnings above once reconnecting has been tried and the input still reads ~0 A.
+    "next-5v": "Power warning. The charger was reconnected and still no power is coming in. Next, try a plain five "
+               "volt source: a computer's USB-A port, or a basic charger. If nothing works, unplug the headset and "
+               "power it off.",
+    "next-off": "Power warning. Still no power coming in, and a five volt source did not help either. Unplug the headset "
+                "and power it off to save the battery. Then contact Steam Support.",
+    "sourcing": "The headset is giving power to whatever is plugged into it. For an accessory that is normal. A charger or "
+                "power bank is not charging it: unplug that, and plug it in again.",
     "ok": "Charging again.",
     "shutdown-warn": "Battery low and not charging. Shutting down in {countdown} seconds. "
                      "Plug into a charger that works to cancel.",
@@ -393,11 +431,14 @@ TITLES = {"stuck": "charger stuck, not charging", "no-input": "plugged in, no po
           "no-power": "charger connected, no power at all",
           "cant-keep-up": "charger can't keep up", "hot": "charging limited by battery temperature", "discharge": "discharging while plugged in",
           "draining": "battery dropping while plugged in", "slow": "slow 5 V charger", "ok": "charging again",
+          "sourcing": "powering what is plugged in, not charging", "next-5v": "still no power after reconnecting", "next-off": "still no power: unplug it and power it off",
           "shutdown-warn": "low battery, shutting down soon", "shutdown-cancel": "shutdown cancelled",
           "shutdown-held": "shutdown cancelled by you",
           "poweroff": "shut down, battery low: unplug it", "poweroff-failed": "could not shut down, do it by hand",
           "test": "test alert"}
 SEVERE = ("stuck", "no-input", "no-power", "hot", "cant-keep-up", "discharge", "draining")  # most specific first
+# The warnings that can mean "no power comes in"; for the last two only while the input reads ~0 A.
+NO_INPUT_KINDS = ("stuck", "no-input", "no-power", "discharge", "draining")
 URGENT = SEVERE + ("shutdown-warn", "poweroff", "poweroff-failed")
 
 
@@ -429,15 +470,39 @@ def not_charging_for_sure(s):
     return s.get("fg_cur") is not None or s.get("bat_cur") is not None or s.get("bat_status") is not None
 
 
+# Two sensors claim the battery's temperature. FG (and sysfs `temp`) is the fuel gauge's own. PMIC is the charger
+# chip's reading of its battery thermistor input (the ADC channel `battery_temp`; board and chip temperatures are other
+# channels). The two agree within a degree or so at rest, but the PMIC one jumps with the load: at 2 A and more out of
+# the battery it read 5 °C higher on average and up to 10, and fell back when the load did. Where each sits is not
+# documented, so which is nearer the cells is not known. At PMIC readings up to 48 °C (gauge 38) the chip's own
+# `Hot` flag stayed 0, so a high PMIC reading alone is no sign that charging is limited. Hence: the gauge decides, the
+# PMIC reading counts only where there is no gauge reading, and where they are apart both are named.
+APART = 3.0     # °C
+
+
 def battery_temp(s):
-    """The hottest battery reading this sample has: sysfs (the fuel gauge's temp), the daemon's FG and PMIC
-    readings. None when it carries none."""
-    got = [s.get(k) for k in ("bat_temp", "fg_temp", "pmic_temp") if s.get(k) is not None]
-    return max(got) if got else None
+    """The battery temperature the rules use: the fuel gauge's (sysfs, else the daemon's FG reading), else the charger
+    chip's (PMIC). None when the sample carries none."""
+    return next((s[k] for k in ("bat_temp", "fg_temp", "pmic_temp") if s.get(k) is not None), None)
+
+
+def temp_text(s):
+    """'35 °C', or '35 °C by the fuel gauge, 43 °C by the charger chip' when the two sensors are apart; '' for none."""
+    t, pmic = battery_temp(s), s.get("pmic_temp")
+    if t is None:
+        return ""
+    if pmic is not None and abs(pmic - t) >= APART:
+        return f"{t:.0f} °C by the fuel gauge, {pmic:.0f} °C by the charger chip"
+    return f"{t:.0f} °C"
 
 
 HOT_NOTE = ("The battery is hot too{temp}. Heat can pause charging, but it does not cut the power "
             "coming in, so heat alone does not explain this. Let it cool anyway: off your face, out of the sun.")
+# Written, never spoken: what is left to try when nothing comes in. Not a promise: on our own unit (2026-12-29) a
+# 5 V source did not help either.
+LADDER = ("If that does not help, try a plain 5 V source: a computer's USB-A port, or a basic charger. Some owners report "
+          "that it helps; it is not a cure. If nothing works, unplug the headset and power it off to save the battery.")
+NEXT_NOTE = "What charge-watch sees: {what}. The five volt tip comes from other owners; it is not a cure."
 HOT_DETAIL = ("Power is still coming in, but the battery's temperature limit is holding charging back. It is not the "
               "QPH2 bug of SteamOS #2879 and not a fault: charging resumes once the battery cools.")
 
@@ -447,6 +512,36 @@ def charging_now(s):
     if cur is not None:
         return cur > 0.05
     return (s.get("bat_status") or s.get("chg_stat")) in ("Charging", "Full")
+
+
+def minutes_to_empty(charge_mah, readings, gauge_avg=None):
+    """Minutes until the battery is empty at its present draw, or None when that would be a guess. readings: recent
+    [(t, amps)], negative = discharging. It needs three over 40 s or more, most of them near their median; with
+    fewer, the gauge's own average if it agrees with the last reading."""
+    if not charge_mah or charge_mah <= 0 or not readings:
+        return None
+    amps = sorted(a for _, a in readings)
+    med, avg = amps[len(amps) // 2], None
+    near = [a for a in amps if abs(a - med) <= 0.4 * abs(med)]
+    if len(amps) >= 3 and readings[-1][0] - readings[0][0] >= 40:
+        if len(near) >= 0.75 * len(amps):
+            avg = sum(near) / len(near)
+    elif gauge_avg is not None and abs(gauge_avg - readings[-1][1]) <= 0.4 * abs(gauge_avg):
+        avg = gauge_avg
+    if avg is None or avg > -0.2:             # charging, or so little that the time says nothing
+        return None
+    m = charge_mah / 1000 / -avg * 60
+    return m if m <= 360 else None
+
+
+def time_left_text(m):
+    """Rounded down: 'about 35 minutes to empty at this rate.'; '' for None."""
+    if m is None:
+        return ""
+    if m < 5:
+        return "Less than 5 minutes to empty at this rate."
+    m = int(m // 5 * 5) if m < 120 else int(m // 30 * 30)
+    return f"About {m} minutes to empty at this rate." if m < 120 else f"About {m / 60:g} hours to empty at this rate."
 
 
 class Rules:
@@ -461,13 +556,71 @@ class Rules:
         self.heat_t = None          # the last time the daemon said heat limits charging
         self.early = []             # this plug-in's early signs of the input collapsing: [(t, line)]
         self.heat = False           # this sample counts as hot: a reading at `hot` or over, the Hot flag, a heat line
-        self.temp = None            # this sample's hottest battery reading
+        self.temp = ""              # this sample's battery temperature in words (temp_text)
+        self.src_t = None           # since when the headset has been powering what is plugged in (also names the attach)
+        self.load = []              # recent battery currents, plugged in or not: [(t, amps)]
+        self.no_input = False       # this sample: plugged in, and no input current (or none at all: no-power)
         self._events = []           # early-sign and heat lines not yet taken by take_events()
+        # One stretch of no input across replugs: when it was last seen, the port's plug-in count at its start, whether it
+        # was reconnected since, whether a 5 V source was among the tries, and since when real input has come back.
+        self.ep_t = self.ep_plugins = self.ep_5v_t = self.ep_real_t = None
+        self.ep_replug = self.ep_off = self.ep_5v = False
         self.port = PortWatch()     # the USB-C port's own log: a charger seen on the CC line, no VBUS
 
     def _reset(self):
         self.hist, self.since, self.active = [], {}, []
         self.qph2_dropped, self.early, self.chg_t = False, [], None
+
+    def _episode(self, s, connected):
+        """Remember across replugs that no input came, until real input has lasted `real_input` s or nothing has
+        been plugged in for `episode` s. A drop of the cable is a reconnect only once something is back in."""
+        t = s["t"]
+        if self.ep_t is not None and t - self.ep_t > self.o["episode"]:
+            self.ep_t = None
+        if not connected:
+            self.ep_off, self.ep_5v_t = True, None
+            return
+        cur = s.get("usb_cur")
+        if (cur is not None and cur >= 0.10) or (cur is None and not self.no_input and charging_now(s)):
+            if self.ep_real_t is None:       # a second or two of current on plugging in is not a recovery
+                self.ep_real_t = t
+            if t - self.ep_real_t >= self.o["real_input"]:
+                self.ep_t = None
+            return
+        self.ep_real_t = None
+        if not self.no_input:
+            return
+        if self.ep_t is None:
+            self.ep_plugins, self.ep_5v_t = self.port.plugins, None
+            self.ep_replug = self.ep_off = self.ep_5v = False
+        self.ep_t = t
+        if self.ep_off or self.port.plugins != self.ep_plugins:
+            self.ep_replug = True
+        v = s.get("usb_neg_v")
+        if v is None or not 4.0 <= v <= 5.5:
+            self.ep_5v_t = None
+        elif self.ep_5v_t is None:
+            self.ep_5v_t = t
+        elif t - self.ep_5v_t >= self.o["weak_hold"]:
+            self.ep_5v = True
+
+    def _sourcing(self, s):
+        """The headset has been powering what is plugged in for `source_hold` s, and that is not a known accessory."""
+        t, port = s["t"], self.port
+        if port.seen:
+            self.src_t = None if port.src_mode else port.src_since
+        elif not s.get("sourcing"):
+            self.src_t = None
+        elif self.src_t is None:
+            self.src_t = t
+        return self.src_t is not None and t - self.src_t >= self.o["source_hold"]
+
+    def say(self, kind):
+        """The message for a warning (a key of MESSAGES): the warning's own, or, once reconnecting has been tried and
+        still nothing comes in, the next step."""
+        if kind in NO_INPUT_KINDS and self.no_input and self.ep_t is not None and self.ep_replug:
+            return "next-off" if self.ep_5v else "next-5v"
+        return kind
 
     def take_events(self):
         """Early-sign and heat lines seen since the last call, as event dicts for events.jsonl."""
@@ -483,11 +636,24 @@ class Rules:
             self.early.append((t, line))
             self._events.append({"t": t, "event": "early-sign", "line": line})
 
+    def time_left(self, s):
+        """'About N minutes to empty at this rate.', or '' when it cannot be told."""
+        if (s.get("fg_cur") or 0) > 0.05 or (s.get("bat_cur") or 0) > 0.05:     # the two do not agree it is draining
+            return ""
+        return time_left_text(minutes_to_empty(s.get("charge_mah"), self.load, s.get("bat_avg")))
+
     def notes(self, kind, s=None):
-        """Written notes (never spoken) for a severe warning: the battery is hot too, and the early signs."""
+        """Written notes (never spoken) for a severe warning: what else to try when no power comes in, that the
+        battery is hot too, and the early signs. First the time left, where it can be told."""
         out = []
+        left = self.time_left(s) if s and kind in SEVERE and kind != "hot" else ""
+        if left:
+            out.append(left)
+        if kind in NO_INPUT_KINDS and self.no_input:
+            said = self.say(kind)
+            out.append(LADDER if said == kind else NEXT_NOTE.format(what=TITLES[kind]))
         if kind in SEVERE and kind != "hot" and self.heat:
-            out.append(HOT_NOTE.format(temp=f" ({self.temp:.0f} °C)" if self.temp is not None else ""))
+            out.append(HOT_NOTE.format(temp=f" ({self.temp})" if self.temp else ""))
         if kind == "hot":
             out.append(HOT_DETAIL)
         if kind in ("stuck", "no-input") and self.early:
@@ -506,25 +672,31 @@ class Rules:
 
     def step(self, s):
         self._note_events(s)
+        cur = battery_current(s)
+        if cur is not None:
+            self.load = [x for x in self.load if x[0] >= s["t"] - self.o["load_window"]] + [(s["t"], cur)]
         p = plugged(s)
         if p is None:           # a partial block says nothing about the charger: keep the state as it is
             return self.active
         t, soc = s["t"], s.get("soc")
         if self.unplug_t is not None and t - self.unplug_t > self.o["replug"]:
             self._reset()       # unplugged longer than a replug: restart everything
+        self.no_input = False
         if not p:
             # The port sees a charger on the CC line but VBUS never came: unplugged to every other reading.
             w = self.port.waiting(t)
             if w is not None and w >= self.o["hold"] and (soc is None or soc < self.o["full"]):
-                self.active = ["no-power"]
+                self.active, self.no_input = ["no-power"], True
+                self._episode(s, True)
                 return self.active
             # A short drop (a reseat, a charger swap, the ~30 s USB blackout after a QPH2 dropout) keeps the timers:
             # a replug into another charger that does not charge either should not wait its whole hold again
             # (one boot in a #2879 log: three replugs in 90 s, never 60 s in one piece).
             if self.unplug_t is None:
                 self.unplug_t = t
-            self.active, self.chg_t = [], None
-            return []
+            self._episode(s, w is not None)
+            self.active, self.chg_t = ["sourcing"] if self._sourcing(s) else [], None
+            return self.active
         self.unplug_t = None
         if soc is not None:
             self.hist.append((t, soc))
@@ -537,7 +709,7 @@ class Rules:
         # too, and it says it at every daemon start, at 34-42 °C in one #2879 log.
         heat = (temp is not None and temp >= self.o["hot"]) or bool(s.get("chg_hot")) or \
             (temp is None and self.heat_t is not None and t - self.heat_t <= self.o["heat_window"])
-        self.heat, self.temp = heat, temp
+        self.heat, self.temp = heat, temp_text(s)
         detail, usb_cur, active = s.get("detail") or {}, s.get("usb_cur"), []
         low_in_ok = topping_off(detail)     # low input current is expected then; the gauge rules below still count
         in_qph2_at_0 = not low_in_ok and s.get("qph") == 2 and usb_cur is not None and usb_cur < 0.10
@@ -554,6 +726,8 @@ class Rules:
             active.append("stuck")
         noin = not stuck and (detail.get("Input OK") == 0 or
                               (not low_in_ok and (aicl_floor(s) or usb_cur is not None and usb_cur < 0.05)))
+        self.no_input = guard and (stuck or noin)
+        self._episode(s, True)
         if self._held("no-input", guard and noin, t, self.o["hold"]):
             active.append("no-input")
         # Heat: the charger chip has paused charging (it does not say Charging, and no current goes into the battery)
@@ -600,10 +774,13 @@ class Announcer:
 
     def __init__(self, repeat=DEFAULTS["repeat"], repeat_low=DEFAULTS["repeat_low"], low=DEFAULTS["low"]):
         self.repeat, self.repeat_low, self.low = repeat, repeat_low, low
-        self.last, self.said_slow, self.severe_on = {}, False, False
+        self.last, self.said_slow, self.severe_on, self.said_src = {}, False, False, None
 
-    def step(self, t, active, plugged_now, charging=False, soc=None):
+    def step(self, t, active, plugged_now, charging=False, soc=None, attach=None):
+        """attach: when the headset began powering what is plugged in (Rules.src_t): 'sourcing' is said once for each."""
         out = []
+        if "sourcing" in active and self.said_src != attach:
+            out.append("sourcing"); self.said_src = attach
         if plugged_now is False and "no-power" not in active:
             self.said_slow, self.severe_on = False, False
             return out
@@ -710,11 +887,13 @@ class PushGate:
     def __init__(self, every=DEFAULTS["push_repeat"]):
         self.every, self.last = every, {}
 
-    def allow(self, t, kind):
+    def allow(self, t, kind, said=None):
+        """said: the message it comes with (Rules.say); a new next step is news, whichever warning carries it."""
         if kind in SEVERE:
-            if t - self.last.get(kind, -1e18) < self.every:
+            key = said or kind
+            if t - self.last.get(key, -1e18) < self.every:
                 return False
-            self.last[kind] = t
+            self.last[key] = t
         elif kind == "ok":
             self.last.clear()
         return True
@@ -803,7 +982,8 @@ SPOKEN = {
 }
 # Lines with no bundled clip yet (no Kokoro run since they were added): the chime, the notification and, where one
 # works, a text-to-speech engine carry them. 'shutdown-held' answers a cancel the person just gave, so they are there.
-UNVOICED = ("shutdown-held", "no-power")
+# The next-step lines have none either, and no clip stands in for them: every charger clip says "reseat the cable".
+UNVOICED = ("shutdown-held", "no-power", "next-5v", "next-off", "sourcing")
 CLIP_FOR = {"no-power": "no-input"}    # said with the clip of a line that is true of it too
 VOICE_MODES = ("auto", "tts", "off")
 
@@ -916,7 +1096,7 @@ def alert(kind, mode="auto", say_cmd=None, volume_floor=DEFAULTS["volume_floor"]
     print(f"{time.strftime('%H:%M:%S')} {kind}: {msg}" + (f"\n  {note}" if note else ""), flush=True)
     if mode == "print":
         return
-    calm = kind in ("ok", "slow", "shutdown-cancel", "shutdown-held")
+    calm = kind in ("ok", "slow", "sourcing", "shutdown-cancel", "shutdown-held")
     try:
         with Loud(0 if calm else volume_floor):
             if mode in ("auto", "chime"):
@@ -924,7 +1104,7 @@ def alert(kind, mode="auto", say_cmd=None, volume_floor=DEFAULTS["volume_floor"]
                 if player:
                     fd, wav = tempfile.mkstemp(suffix=".wav"); os.close(fd)
                     try:
-                        chime_wav(wav, "ok" if kind in ("ok", "shutdown-cancel", "shutdown-held") else "warn", beeps=1 if calm else beeps)
+                        chime_wav(wav, "ok" if kind in ("ok", "sourcing", "shutdown-cancel", "shutdown-held") else "warn", beeps=1 if calm else beeps)
                         _run_quiet([player, wav], 20)
                     finally:
                         os.unlink(wav)
@@ -1334,7 +1514,7 @@ def collect(root="/", scrub=None):
 def facts(snap):
     """What a snapshot says, in the few terms the diagnosis needs."""
     f = {"soc": None, "bat_status": None, "bat_cur": None, "charge_mah": None, "usb_online": False,
-         "partner": False, "contract_v": None, "pdos": [], "detail": {}, "vbus_v": None,
+         "partner": False, "contract_v": None, "sourcing": False, "pdos": [], "detail": {}, "vbus_v": None,
          "aicl_state": None, "chg_online": None, "bat_temp": None}
     ch = f"sys/class/power_supply/{CHARGER}/"
     f["aicl_state"] = (lambda n: int(n) if n is not None else None)(_num(snap.get(ch + "aicl_state")))
@@ -1362,8 +1542,10 @@ def facts(snap):
             f["detail"] = parse_detail(v)
     f["partner"] = any(re.match(r"sys/class/typec/port\d+-partner/", k) for k in snap) or \
         any(re.match(r"sys/class/typec/port\d+/port\d+-partner/", k) for k in snap)
+    f["sourcing"] = f["partner"] and any("[source]" in v for k, v in snap.items()
+                                         if re.match(r"sys/class/typec/port\d+/power_role$", k))
     m = re.search(r"Voltage=(\d+)mV", snap.get(REPORT_RUN + "/typec_contract", ""))
-    if m:
+    if m and not f["sourcing"]:
         f["contract_v"] = int(m.group(1)) / 1000
     if snap.get(REPORT_RUN + "/ac_status") == "Connected":
         f["usb_online"] = True
@@ -1395,6 +1577,9 @@ def seen(f):
 def short(f):
     pd = (f"{f['contract_v']:.0f} V agreed" if f["contract_v"] else "no PD contract")
     cur = f"{f['bat_cur']:+.2f} A" if f["bat_cur"] is not None else "? A"
+    if f.get("sourcing"):
+        return f"gives power to what is plugged in (USB-C power role: source), battery {cur}" + \
+            (f", {f['soc']} %" if f["soc"] is not None else "")
     return (f"{'sees power' if seen(f) else 'sees NO power'} (USB online {'yes' if f['usb_online'] else 'no'}, "
             f"USB-C partner {'yes' if f['partner'] else 'no'}, {pd}"
             + (f", VBUS {f['vbus_v']} V" if f["vbus_v"] is not None else "") + f"), battery {cur}"
@@ -1422,10 +1607,16 @@ FINDINGS = {
         "With the charger plugged in, nothing on the headset's USB-C side reacts: no USB power, no USB-C "
         "partner, no power agreement. Try another cable and another charger. If none is ever seen, "
         "it's the headset, not the charger. Run the sleep test too: some units charge only while asleep."),
+    "sourcing": (
+        "The headset powers what is plugged in, instead of charging from it",
+        "The USB-C port agreed to be the power source, so the headset's battery feeds the other device. That is normal "
+        "for an accessory. With a power bank or a charger it is the wrong way round: unplug it and plug it in again, "
+        "and try another cable or another of its ports."),
     "qph2-stuck": (
         "The charger chip is stuck (the QPH2 bug, SteamOS issue #2879)",
         "The headset agreed power with the charger, but its charger chip went into its QPH2 mode and stopped "
-        "taking input. Reseat the cable or switch chargers. #2879 has a workaround (a root change: read the "
+        "taking input. Reseat the cable or switch chargers. If that does not help, try a plain 5 V source (a "
+        "computer's USB-A port, or a basic charger): some owners report that it helps; it is not a cure. #2879 has a workaround (a root change: read the "
         "thread first). Don't let it reach 0 %, and don't leave it powered off on that charger: units in "
         "#2879 drained that way and never came back. Unplug it."),
     "aicl-50ma": (
@@ -1480,6 +1671,8 @@ def diagnose(steps, user_plugged=None, sleep=None):
     plugged_now = user_plugged if user_plugged is not None else seen(last)
     if not plugged_now:
         return "unplugged"
+    if last.get("sourcing"):
+        return "sourcing"
     if any(qph2_stuck(f["detail"]) for f in allf):
         return "qph2-stuck"
     if any(aicl_floor(f) and seen(f) for f in allf):
@@ -1568,6 +1761,8 @@ def valve_text(pattern, info, f0, steps, sleep, charger):
         "aicl-50ma": "The headset sees the charger, but pm8550b-charger/aicl_state reads 66560 while its online "
                      "reads 0: the input appears stuck at the 50 mA minimum after the switch to 15 V, as one tester "
                      "reported on SteamOS issue #2879 (comment 7223902695).",
+        "sourcing": "With the charger or power bank plugged in, the headset's USB-C port takes the power source role "
+                    "(typec power_role: source) and its battery drains into the other device.",
         "input-refused": "The headset sees the charger, but the charger chip reports no usable input "
                          "(status_detailed: Input OK 0).",
         "pd-not-negotiated": "The charger offers more than 5 V, but the headset never negotiates above 5 V.",
@@ -1668,6 +1863,7 @@ def run_report(root="/", ask=input, say=print, guided=True, sleep_test=None, cha
             valve_text(pattern, info, f0, steps, sleep, charger), "",
             "== What it saw =="]
     text += [f"{label}: {short(f)}" for label, f in steps]
+    text += [x for x in [boot_flags_text(boot_flags())] if x]
     if timeline:
         text += ["", "After plugging back in (seconds: what it saw):"]
         text += [f"  +{t:>3} s  {short(f)}" for t, f in timeline]
@@ -1827,6 +2023,28 @@ BOOT_LATCH_NOTE = ("Shown only, never a verdict: a headset that charges normally
                    "'CFLY hard fault' too.")
 
 
+BOOT_FLAGS = ("CFLY hard fault", "soft start not done")     # the two worth naming outside that section
+
+
+def boot_flags():
+    """Which of BOOT_FLAGS the charger had latched when this boot started."""
+    if not shutil.which("journalctl"):
+        return []
+    try:
+        r = subprocess.run(["journalctl", "--no-pager", "-q", "-o", "json", "-b", "_TRANSPORT=kernel", "-g",
+                            "PON +[A-Z]+ +LT"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    got = [m.group(2).lower() for m in (BOOT_LATCH.search(e[1]) for e in
+                                        (_journal_entry(x) for x in r.stdout.splitlines()) if e) if m]
+    return [k for k in BOOT_FLAGS if any(k.lower() in g for g in got)]
+
+
+def boot_flags_text(flags):
+    return ("Charger chip at this start-up: " + ", ".join(flags) + ". A detail for a bug report, not a verdict: our own "
+            "unit latched these at earlier start-ups too and still charged.") if flags else ""
+
+
 def boot_latches(scrub, boots=20):
     """What the charger had latched at each start-up the journal still holds, oldest first, then how many boots showed
     each flag. Boots are numbered, not dated: when someone uses their headset is nobody's business."""
@@ -1906,15 +2124,54 @@ def last_not_charging(state_dir=None):
     return None
 
 
-def collect_bundle(root="/", minutes=5, around=None, out_dir=None, now=None, state_dir=None, why="on request"):
+COLLECT_MIN = 5        # minutes collected by default
+COLLECT_REACH = 60     # minutes: how far back the default window goes to find the plug-in
+RESEAT_GAP = 600       # s: plug-ins closer than this after an unplug belong to one attempt
+
+
+def first_plug_in(end, reach=COLLECT_REACH):
+    """When the present attempt at charging began, or None: the last plug-in in the `reach` minutes before `end`, and
+    back from it through reseats and charger swaps to the first of them, the one that went wrong."""
+    t0 = end - reach * 60
+    try:
+        r = subprocess.run(["journalctl", "--no-pager", "-q", "-o", "json", "-t", TYPEC_LOGGER, "-t", DAEMON, "--since",
+                            "@%d" % int(t0), "--until", "@%d" % math.ceil(end)], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = sorted((e for e in (_journal_entry(x) for x in r.stdout.splitlines()) if e and t0 <= e[0] <= end + 1),
+                   key=lambda e: e[0])
+    ports = [(t, m.group(1)) for t, m in ((t, TCPM_STATE.search(line)) for t, line in lines) if m]
+    edges = [(t, st == "SNK_ATTACHED") for t, st in ports if st in ("SNK_ATTACHED", "SNK_UNATTACHED")]
+    if not any(on for _, on in edges):      # no USB-C log: the daemon's own online flag
+        usb = [(t, m.group(1) == "1") for t, m in ((t, PATTERNS["usb"].search(line)) for t, line in lines) if m]
+        edges = [b for a, b in zip(usb, usb[1:]) if a[1] != b[1]]
+    first = None
+    for t, on in reversed(edges):
+        if on:
+            first = t
+        elif first is not None and first - t > RESEAT_GAP:
+            break
+    return first
+
+
+def collect_bundle(root="/", minutes=None, around=None, out_dir=None, now=None, state_dir=None, why="on request"):
     """Writes ~/charge-watch-logs-<UTC time>.tar.gz and returns its path. Window: the last `minutes` before now, or
-    `minutes` either side of `around` (epoch s; never past now)."""
+    `minutes` either side of `around` (epoch s; never past now). Without `minutes`: COLLECT_MIN, and back to a minute
+    before the plug-in (first_plug_in) where that is earlier."""
     scrub = scrubber(root)
-    now = now or time.time()
+    now, reach = now or time.time(), minutes is None
+    minutes = COLLECT_MIN if reach else minutes
     if around:
         t0, t1 = around - minutes * 60, min(around + minutes * 60, now)
     else:
         t0, t1 = now - minutes * 60, now
+    if reach:
+        t = first_plug_in(around or now)
+        if t and t - 60 < t0:
+            t0 = t - 60
+            why += ", and back to when the charger was plugged in"
+        elif not t:
+            why += f"; no plug-in seen in the {COLLECT_REACH} min before: --minutes N reaches further"
     ts = lambda t: time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(t)) + " UTC"   # noqa: E731
     snap = collect(root, scrub)
     f = facts(snap)
@@ -1987,14 +2244,15 @@ def collect_bundle(root="/", minutes=5, around=None, out_dir=None, now=None, sta
 
 
 def cmd_collect(a):
-    around, why = None, f"the last {a.minutes} min"
+    n = COLLECT_MIN if a.minutes is None else a.minutes
+    around, why = None, f"the last {n} min"
     if a.last:
         around = last_not_charging()
         if not around:
             print("charge-watch: no not-charging warning in " + os.path.join(STATE_DIR, "events.jsonl") +
-                  "; collecting the last %d min instead" % a.minutes, file=sys.stderr)
+                  "; collecting the last %d min instead" % n, file=sys.stderr)
         else:
-            why = f"{a.minutes} min either side of the last not-charging warning"
+            why = f"{n} min either side of the last not-charging warning"
     path = collect_bundle(root=a.root, minutes=a.minutes, around=around, out_dir=a.out, why=why)
     print(path)
     print("Read it first (tar -xzf it, or open it in a file manager). To share: attach it to SteamOS #2879, "
@@ -2104,9 +2362,10 @@ def cmd_replay(a):
         n += 1; last = s
         act = rules.step(s)
         events += rules.take_events()
-        for k in ann.step(s["t"], act, plugged(s), charging_now(s), s.get("soc")) + guard.step(s):
+        for k in ann.step(s["t"], act, plugged(s), charging_now(s), s.get("soc"), rules.src_t) + guard.step(s):
             notes = alert_notes(k, s, rules)
-            alerts.append({"t": s["t"], "alert": k, "sample": s, **({"notes": notes} if notes else {})})
+            said = rules.say(k)
+            alerts.append({"t": s["t"], "alert": k, "sample": s, **({"say": said} if said != k else {}), **({"notes": notes} if notes else {})})
         if guard.done:
             break                # the headset would have powered off here
     if a.json:
@@ -2117,7 +2376,8 @@ def cmd_replay(a):
             if e["event"] == "early-sign":
                 print(f"  {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(e['t']))}  {'early sign':<12}  {e['line']}")
         for e in alerts:
-            print(f"  {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(e['t']))}  {e['alert']:<12}  {describe(e['sample'])}")
+            print(f"  {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(e['t']))}  {e['alert']:<12}  {describe(e['sample'])}"
+                  + (f"  -> {e['say']}" if e.get("say") else ""))
             for note in e.get("notes", []):
                 print(f"      {note}")
         if not alerts:
@@ -2148,9 +2408,8 @@ def describe(s):
         parts.append(f"battery {cur:+.2f} A")
     if s.get("bat_status") or s.get("chg_stat"):
         parts.append((s.get("bat_status") or s.get("chg_stat")).lower())
-    temp = battery_temp(s)
-    if temp is not None:
-        parts.append(f"battery {temp:.0f} °C")
+    if temp_text(s):
+        parts.append(f"battery {temp_text(s)}")
     return ", ".join(parts)
 
 
@@ -2168,6 +2427,49 @@ def latest_daemon_sample():
 
 
 STALE = 120  # s: a daemon block older than this is not "now"
+HISTORY = 900  # s of the daemon's blocks `status` reads first, for what one reading cannot say
+
+
+# The running service leaves its verdict here after every reading, so `status` and the alarm give one answer.
+
+def state_path(state_dir=None):
+    return os.path.join(state_dir or STATE_DIR, "state.json")
+
+
+def write_state(st, state_dir=None):
+    try:
+        os.makedirs(state_dir or STATE_DIR, exist_ok=True)
+        tmp = state_path(state_dir) + ".part"
+        with open(tmp, "w") as f:
+            json.dump(st, f)
+        os.replace(tmp, state_path(state_dir))
+    except OSError:
+        pass
+
+
+def service_state(now=None, state_dir=None):
+    """The running service's last verdict, or None if it is not running (nothing written for STALE s)."""
+    try:
+        with open(state_path(state_dir)) as f:
+            st = json.load(f)
+        age = (time.time() if now is None else now) - float(st["t"])
+        ok = -5 <= age <= STALE and all(k in MESSAGES for k in st["active"] + list(st["say"].values()))
+        return st if ok else None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def recent_daemon_samples(now, span=HISTORY):
+    """The charge daemon's blocks of the last `span` s of this boot. A stall that began with the input falling to 0 A
+    in QPH2 reads as plain "no input" minutes later: only what came before tells the two apart."""
+    if not shutil.which("journalctl"):
+        return []
+    try:
+        r = subprocess.run(["journalctl", "-o", "json", "-b", "-t", DAEMON, "--since", "@%d" % (now - span), "--no-pager",
+                            "-q"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return list(samples_from_lines(e for e in (_journal_entry(x) for x in r.stdout.splitlines()) if e))
 
 
 def recent_port_lines(n=80):
@@ -2193,29 +2495,42 @@ def cmd_status(a):
     s = merge_sysfs(s, sysfs) if s else sysfs
     p = plugged(s)
     rules = Rules(hold=0, weak_hold=0, drain_hold=0, slow_hold=0)
+    for old in recent_daemon_samples(s["t"]):
+        if old["t"] < s["t"] - 0.5:
+            rules.step(old)
     for t, line in recent_port_lines():
         rules.port.feed(t, line)
     w = rules.port.waiting(s["t"])
     no_power = not p and w is not None and w >= DEFAULTS["hold"]   # a plug-in this second is still negotiating
-    act = rules.step(s) if p or no_power else []
-    r = {"source": s.get("src"), "sample": s, "plugged": bool(p), "verdict": act or ["ok"],
-         "messages": [MESSAGES[k] for k in act], "note": note,
-         "notes": [n for k in act for n in rules.notes(k, s)],
+    act = rules.step(s) if p or no_power else [k for k in rules.step(s) if k == "sourcing"]
+    say, by = {k: rules.say(k) for k in act}, "this reading"
+    svc = service_state()
+    if svc and svc["plugged"] == bool(p) and svc["active"] and (act or not charging_now(s)):
+        act, say, by = svc["active"], svc["say"], "the running service"    # what the alarm is saying: one verdict
+    elif svc and set(act) & set(SEVERE):
+        note = "; ".join(x for x in (note, "the service has not warned yet: a fault has to last first") if x)
+    r = {"source": s.get("src"), "sample": s, "plugged": bool(p), "verdict": act or ["ok"], "verdict_by": by,
+         "messages": list(dict.fromkeys(MESSAGES[say.get(k, k)] for k in act)), "note": note,
+         "notes": list(dict.fromkeys(n for k in act for n in rules.notes(k, s))),
          "likely": (lambda w: {"id": w, "text": LIKELY[w]} if w else None)(likely(s) if set(act) & set(SEVERE) else None),
+         "boot_flags": boot_flags(),
          "settings": {**{k: o[k] for k in SETTINGS}, "push": push_services(cfg), "speech": speech_path(o["voice"], _say(o))}}
     if a.json:
         print(json.dumps(r))
     else:
         print(f"{describe(s)}  [{s.get('src')}]" + (f"  ({note})" if note else ""))
-        print(("verdict: " + ", ".join(r["verdict"])) if p or act else "verdict: not plugged in")
+        print(("verdict: " + ", ".join(r["verdict"]) + (f"  (from {by})" if act and svc else "")) if p or act else
+              "verdict: not plugged in")
         for m in r["messages"]:
             print("  " + m)
         if r["likely"]:
             print("  " + r["likely"]["text"])
         for n in r["notes"]:
             print("  " + n)
+        if r["boot_flags"]:
+            print("  " + boot_flags_text(r["boot_flags"]))
         print("settings: " + describe_settings(o, cfg))
-    return 1 if set(act) - {"slow"} else 0
+    return 1 if set(act) - {"slow", "sourcing"} else 0
 
 
 def _say(o):
@@ -2282,20 +2597,22 @@ def cmd_run(a):
                "shutdown_at": o["shutdown_at"], "push": push_services(cfg)})
 
     def fire(k, s):
-        text = message(k, o)
+        said = rules.say(k)
+        text = message(said, o)
         why = likely(s) if k in SEVERE else None
         note = " ".join(alert_notes(k, s, rules)) or None
-        log_event({"t": time.time(), "event": "alert", "alert": k, "sample": s, **({"likely": why} if why else {}),
+        log_event({"t": time.time(), "event": "alert", "alert": k, "sample": s, **({"say": said} if said != k else {}),
+                   **({"likely": why} if why else {}),
                    **({"note": note} if note else {})})
         snapshot.step(k)
         th = None
-        if push_services(cfg) and gate.allow(s["t"], k):
+        if push_services(cfg) and gate.allow(s["t"], k, said):
             th = threading.Thread(target=push, args=(k, text + (" " + note if note else ""), cfg, s.get("soc")),
                                   daemon=True)
             th.start()
         button = offer_cancel(text, o["countdown"]) if k == "shutdown-warn" else None
         alert(k, o["alert"], _say(o), o["volume_floor"], 1 if k == "poweroff" else o["beeps"], text=text, voice=o["voice"],
-              note=note, notify=button is None)
+              note=note, notify=button is None, spoken=[said] if said != k else None)
         return th
 
     last = {"s": None}
@@ -2321,11 +2638,12 @@ def cmd_run(a):
             print(f"charge-watch: was asleep {nap['minutes']} min; battery {nap['soc_before']} -> {nap['soc_after']} %"
                   f"{' (on the charger)' if nap['plugged_before'] else ''}", flush=True)
         act = rules.step(s)
+        write_state({"t": time.time(), "active": act, "say": {k: rules.say(k) for k in act}, "plugged": bool(plugged(s))})
         for ev in rules.take_events():
             log_event(ev)
             if ev["event"] == "early-sign":
                 print(f"charge-watch: early sign from the charge daemon: {ev['line']}", flush=True)
-        for k in ann.step(s["t"], act, plugged(s), charging_now(s), s.get("soc")) + guard.step(s, time.monotonic()):
+        for k in ann.step(s["t"], act, plugged(s), charging_now(s), s.get("soc"), rules.src_t) + guard.step(s, time.monotonic()):
             th = fire(k, s)
             if k == "poweroff":
                 if th:
@@ -2438,7 +2756,8 @@ def main(argv=None):
                         description="Saves the deckard_charge_daemon and typec-logger-wrapper.sh journal lines, the "
                                     "kernel's USB-C/charger lines, the PD capabilities (PPS included), the sysfs state "
                                     "and the SteamOS version to one scrubbed .tar.gz. Nothing is sent anywhere.")
-    co.add_argument("--minutes", type=int, default=5, help="window length (default 5: the last 5 min)")
+    co.add_argument("--minutes", type=int, help=f"window length, exactly (default: the last {COLLECT_MIN} min, and back "
+                    f"to when the charger was plugged in, at most {COLLECT_REACH} min)")
     co.add_argument("--last", action="store_true", help="the window around charge-watch's last not-charging warning "
                                                         "instead (that many minutes either side)")
     co.add_argument("--out", help="folder for the archive (default: your home folder)")

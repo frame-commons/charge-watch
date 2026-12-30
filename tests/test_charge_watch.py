@@ -757,7 +757,7 @@ class Heat(unittest.TestCase):
         s = list(cw.samples_from_lines([(1.0, "deckard_charge_daemon[1]: " + l) for l in beta_block(pmic=41.5, fg=39.2, hot=1)]))
         self.assertEqual(len(s), 1); s = s[0]
         self.assertAlmostEqual(s["pmic_temp"], 41.5); self.assertAlmostEqual(s["fg_temp"], 39.2)
-        self.assertTrue(s["chg_hot"]); self.assertAlmostEqual(cw.battery_temp(s), 41.5)
+        self.assertTrue(s["chg_hot"]); self.assertAlmostEqual(cw.battery_temp(s), 39.2)
         s = list(cw.samples_from_lines([(1.0, "deckard_charge_daemon[1]: " + l) for l in beta_block()]))[0]
         self.assertFalse(s.get("chg_hot")); self.assertFalse(s.get("heat")); self.assertFalse(s.get("early"))
 
@@ -1885,10 +1885,10 @@ case "$*" in *_TRANSPORT=kernel*) cat {self.d}/kernel.json;; *-t\\ deckard_charg
         with open(self.argsf) as f:
             calls = f.read().splitlines()
         logs = [c for c in calls if "deckard_charge_daemon" in c]
-        self.assertEqual(len(logs), 1)
-        self.assertIn("-t typec-logger-wrapper.sh", logs[0])
-        self.assertNotIn(" -b", logs[0])                     # the window may be in an earlier boot
-        since = int(logs[0].split("--since @")[1].split()[0]); until = int(logs[0].split("--until @")[1].split()[0])
+        self.assertEqual(len(logs), 2)                       # one to find the plug-in, one for the window
+        self.assertIn("-t typec-logger-wrapper.sh", logs[1])
+        self.assertNotIn(" -b", logs[1])                     # the window may be in an earlier boot
+        since = int(logs[1].split("--since @")[1].split()[0]); until = int(logs[1].split("--until @")[1].split()[0])
         self.assertAlmostEqual(until - since, 300, delta=2)
 
     def test_last_centres_the_window_on_the_last_not_charging_warning(self):
@@ -1912,7 +1912,7 @@ case "$*" in *_TRANSPORT=kernel*) cat {self.d}/kernel.json;; *-t\\ deckard_charg
     def test_last_with_no_warning_falls_back_to_now(self):
         _, _, files, err = self.bundle("--last")
         self.assertIn("no not-charging warning", err)
-        self.assertIn("(the last 5 min)", files["README.txt"])
+        self.assertIn("(the last 5 min;", files["README.txt"])
 
     def test_no_charger_says_pps_unknown(self):
         fx.headset(self.root, online=0, partner=False)
