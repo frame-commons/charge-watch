@@ -373,14 +373,15 @@ headset, one that charges or one that has it. Any of these help; post what you f
 6. **If your unit won't charge, whatever the cause:** run `charge-watch report --sleep-test` and share the file as a
    [charging report](https://github.com/frame-commons/charge-watch/issues/new?template=charging-report.yml). Each
    one makes the patterns table better for the next person.
+7. **If you have a USB-C power meter that logs to a computer:** record a full charge with the meter and
+   charge-watch side by side, and see where they disagree. The recipe is new and has not run on a real meter yet:
+   [REPORTS.md, "Measured with a meter"](REPORTS.md#measured-with-a-meter).
 
 ## Other tools, and how this one differs
 
-Two tools already warn when the headset stops charging. Use whichever fits:
+Another tool already warns when the headset stops charging. Use whichever fits:
 - **[cuff](https://github.com/Brobert-in-aus/cuff)** (MIT): a wrist panel with a charging alert (buzz, chime or
   glow), plus time, batteries and quick actions.
-- **[frame-power-notifier](https://github.com/Emisune/frame-power-notifier)**: a VR toast when external power is
-  lost, aimed at battery-bank users.
 
 charge-watch is narrower:
 - **It tells you why** it isn't charging: a stuck QPH2 charger, no input, a charger too weak for the load, or
